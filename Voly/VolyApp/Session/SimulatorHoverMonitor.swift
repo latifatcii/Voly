@@ -8,9 +8,9 @@ import VolyModels
 
 nonisolated(unsafe) private let log = Logger(subsystem: "com.latifatci.Voly", category: "SimulatorHoverMonitor")
 
-/// Captures Mac mouse-move events globally (while the iOS Simulator is
-/// frontmost) and turns them into iOS-scene hover targets. Written to
-/// `session.measurement.hoverID`.
+/// Captures Mac mouse-move events globally (while the iOS Simulator or
+/// Device Hub is frontmost) and turns them into iOS-scene hover targets.
+/// Written to `session.measurement.hoverID`.
 ///
 /// This exists because `UIHoverGestureRecognizer` and `UIPointerInteraction`
 /// do NOT fire in iPhone iOS Simulator — pointer events are only delivered
@@ -47,7 +47,7 @@ final class SimulatorHoverMonitor {
     ///   merely showing Voly never nags about a permission that only hover
     ///   measurement needs.
     func start(announceIfUntrusted: Bool = true) -> Bool {
-        // Only the iOS Simulator's screen needs Accessibility to be found.
+        // Only an iOS simulator's screen needs Accessibility to be found.
         // An emulator's doesn't, and which app is being inspected can
         // change while pick mode is on: without the permission the monitor
         // still runs, for Android alone.
@@ -119,7 +119,7 @@ final class SimulatorHoverMonitor {
             // shows the display under its title bar.
             screenFrame = emulators.androidDisplayFrame(displaySize: pointSize, cursor: currentLocation())
         } else if AccessibilityTrust.isTrusted(prompt: false) {
-            screenFrame = locator.iosScreenRegionInScreen()?.frame
+            screenFrame = locator.iosScreenRegionInScreen(displaySize: pointSize)?.frame
         } else {
             screenFrame = nil
         }

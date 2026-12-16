@@ -27,7 +27,7 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
    xattr -dr com.apple.quarantine /Applications/Voly.app
    ```
 
-Requirements: macOS 14 or later, and Xcode with at least one iOS Simulator runtime. Runtime integration is verified on Xcode 26.2 with the iOS 18.3 and 26.2 simulator runtimes; on a runtime it can't work with, Voly says so instead of guessing.
+Requirements: macOS 14 or later, and Xcode with at least one iOS Simulator runtime. Runtime integration is verified on Xcode 26.2 with the iOS 18.3 and 26.2 simulator runtimes and on Xcode 27.2 with the iOS 27.2 runtime; on a runtime it can't work with, Voly says so instead of guessing. Simulators are shown by Simulator.app through Xcode 26 and by Device Hub from Xcode 27; Voly works next to either.
 
 For Android: `adb` (the Android SDK's platform-tools, as installed by Android Studio) and an emulator running Android 8 (API 26) or later. Nothing else to set up, and nothing changes for you if you don't use Android — see [Android emulators](#android-emulators).
 
@@ -35,13 +35,13 @@ For Android: `adb` (the Android SDK's platform-tools, as installed by Android St
 
 1. Launch Voly. It lives in the menu bar. Each booted simulator gets runtime integration within a few seconds.
 2. Run your app as usual — Xcode ⌘R, the home screen, or `simctl launch`. It comes up inspectable, with the debugger still attached.
-3. Press **⌘E** while the Simulator is frontmost (or **⌃⌥⌘V** from anywhere) to show Voly. It docks next to the simulator window you last focused and opens in pick mode: click a view in any simulator to select it. Press Esc to hand taps back to the app.
+3. Press **⌘E** while the Simulator or Device Hub is frontmost (or **⌃⌥⌘V** from anywhere) to show Voly. It docks next to the simulator window you last focused and opens in pick mode: click a view in any simulator to select it. Press Esc to hand taps back to the app.
 
 Apps that were already running before Voly started are listed as not instrumented; they become inspectable the next time they launch. Voly never restarts an app by itself — the **Relaunch…** button next to such an app does it after asking.
 
 | Shortcut | Action |
 | --- | --- |
-| ⌘E (Simulator frontmost) | Show / hide Voly |
+| ⌘E (Simulator or Device Hub frontmost) | Show / hide Voly |
 | ⌃⌥⌘V | Show / hide Voly from anywhere |
 | ⌃⌥⌘M | Pick mode on / off |
 | ⌃⌥⌘J | Jump to Source for the selected view |

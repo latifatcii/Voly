@@ -2,25 +2,30 @@ import CoreGraphics
 import Foundation
 
 /// Rectangle on screen where the iOS "device screen" is rendered inside
-/// the Simulator window. Cocoa bottom-left screen coordinates.
+/// a window of Simulator.app or Device Hub. Cocoa bottom-left screen
+/// coordinates.
 public struct IosScreenBoundsOnScreen: Sendable, Hashable {
     public let frame: CGRect
     public init(frame: CGRect) { self.frame = frame }
 }
 
-/// Locates the Simulator app's frontmost window. Implementations may be
-/// AX-based, process-based, or fake (for tests).
+/// Locates the frontmost window showing a simulator, in Simulator.app or
+/// Device Hub. Implementations may be AX-based, process-based, or fake
+/// (for tests).
 public protocol SimulatorLocator: Sendable {
-    /// Returns the frontmost Simulator window frame in Cocoa screen
-    /// coordinates (origin = bottom-left of primary screen), or nil if the
-    /// Simulator isn't running, has no window, or Accessibility permission
-    /// was denied.
+    /// Returns that window's frame in Cocoa screen coordinates (origin =
+    /// bottom-left of primary screen), or nil if neither app is running or
+    /// has a window.
     func frontmostSimulatorFrame() -> CGRect?
 
-    /// Returns the iOS screen region inside the Simulator window (the area
-    /// where iOS actually renders, excluding the sim's toolbar and bezel),
-    /// in Cocoa bottom-left screen coords. Nil on any lookup failure.
-    func iosScreenRegionInScreen() -> IosScreenBoundsOnScreen?
+    /// Returns the iOS screen region inside that window (the area where iOS
+    /// actually renders, excluding toolbars, bezel and whatever else the
+    /// window shows), in Cocoa bottom-left screen coords. Nil on any lookup
+    /// failure, e.g. without the Accessibility permission.
+    ///
+    /// - Parameter displaySize: the device display's size in any unit, when
+    ///   known; its proportions tell the display from what is around it.
+    func iosScreenRegionInScreen(displaySize: CGSize?) -> IosScreenBoundsOnScreen?
 }
 
 /// Test-friendly stub whose return values can be set directly.
@@ -40,7 +45,7 @@ public final class StubSimulatorLocator: SimulatorLocator, @unchecked Sendable {
         return frame
     }
 
-    public func iosScreenRegionInScreen() -> IosScreenBoundsOnScreen? {
+    public func iosScreenRegionInScreen(displaySize: CGSize?) -> IosScreenBoundsOnScreen? {
         regionCallCount += 1
         return screenRegion
     }

@@ -61,8 +61,8 @@ final class AppCoordinator {
         if hotkey == nil {
             log.warning("Global hotkey registration failed; menu-bar icon still toggles Voly.")
         }
-        // ⌘E next to the Simulator. Scoped, so ⌘E elsewhere is untouched.
-        var scopedApps: Set<String> = [HotkeyDefaults.simulatorBundleIdentifier]
+        // ⌘E next to the Simulator or Device Hub. Scoped, so ⌘E elsewhere is untouched.
+        var scopedApps = SimulatorHostApp.bundleIdentifiers
         if let own = Bundle.main.bundleIdentifier { scopedApps.insert(own) }
         simulatorHotkey = FrontmostAppHotkey(
             keyCode: HotkeyDefaults.simulatorKeyCode,

@@ -7,7 +7,7 @@ import Foundation
 /// bundle identifier, one window per virtual device.
 public enum AndroidEmulatorApp {
     public static func isEmulator(_ app: NSRunningApplication) -> Bool {
-        guard app.bundleIdentifier != "com.apple.iphonesimulator" else { return false }
+        guard !SimulatorHostApp.isHost(app) else { return false }
         let path = app.executableURL?.path ?? AdbLocator.executablePath(ofProcess: app.processIdentifier)
         return path.map(isEmulator(executablePath:)) ?? false
     }
@@ -72,7 +72,7 @@ public enum AndroidEmulatorScreen {
 /// Where Voly's inspector sits among other apps' windows.
 ///
 /// It floats above everything while the app in front is one it belongs next
-/// to: the Simulator, an emulator, or Voly itself. When the user turns to
+/// to: the Simulator or Device Hub, an emulator, or Voly itself. When the user turns to
 /// another app, the device window drops behind that app's windows, and the
 /// inspector goes with it: an ordinary window just above the device window,
 /// wherever that is in the stack.
@@ -103,7 +103,7 @@ public enum InspectorLayering {
     /// - Parameters:
     ///   - windows: the windows on screen now, front to back.
     ///   - inspector: the inspector panel's own window number.
-    ///   - devicePIDs: the Simulator and the emulators.
+    ///   - devicePIDs: the apps showing simulators, and the emulators.
     public static func placement(
         windows: [OnScreenWindow], inspector: Int, frontmostPID: pid_t?, devicePIDs: Set<pid_t>, ownPID: pid_t
     ) -> Placement {
@@ -142,10 +142,9 @@ public final class DeviceWindowLocator: SimulatorLocator, @unchecked Sendable {
         guard !emulators.isEmpty else { return simulator.frontmostSimulatorFrame() }
 
         let windows = SimulatorWindowPicker.onScreenWindows()
-        let simulatorPID = NSRunningApplication.runningApplications(
-            withBundleIdentifier: "com.apple.iphonesimulator"
-        ).first?.processIdentifier
-        guard let front = Self.frontmostDeviceWindow(in: windows, simulatorPID: simulatorPID, emulatorPIDs: emulators),
+        guard let front = Self.frontmostDeviceWindow(
+            in: windows, simulatorPIDs: SimulatorHostApp.processIDs(), emulatorPIDs: emulators
+        ),
               emulators.contains(front.ownerPID)
         else {
             // A simulator is in front (or nothing usable is): the usual path.
@@ -156,8 +155,8 @@ public final class DeviceWindowLocator: SimulatorLocator, @unchecked Sendable {
         return SimulatorWindowPicker.cocoaFrame(for: bounds, primaryScreenHeight: primaryHeight)
     }
 
-    public func iosScreenRegionInScreen() -> IosScreenBoundsOnScreen? {
-        simulator.iosScreenRegionInScreen()
+    public func iosScreenRegionInScreen(displaySize: CGSize?) -> IosScreenBoundsOnScreen? {
+        simulator.iosScreenRegionInScreen(displaySize: displaySize)
     }
 
     /// Where the inspector belongs among the windows on screen, given the
@@ -165,10 +164,7 @@ public final class DeviceWindowLocator: SimulatorLocator, @unchecked Sendable {
     public func inspectorPlacement(
         of inspector: Int, frontmost: NSRunningApplication?
     ) -> InspectorLayering.Placement {
-        var devices = AndroidEmulatorApp.processIDs()
-        for simulator in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.iphonesimulator") {
-            devices.insert(simulator.processIdentifier)
-        }
+        let devices = AndroidEmulatorApp.processIDs().union(SimulatorHostApp.processIDs())
         return InspectorLayering.placement(
             windows: SimulatorWindowPicker.onScreenWindows(),
             inspector: inspector,
@@ -195,13 +191,13 @@ public final class DeviceWindowLocator: SimulatorLocator, @unchecked Sendable {
         return display.map { SimulatorWindowPicker.cocoaFrame(for: $0, primaryScreenHeight: primaryHeight) }
     }
 
-    /// The first device-sized window, front to back, that belongs to the
-    /// Simulator or to an emulator.
+    /// The first device-sized window, front to back, that belongs to an
+    /// app showing simulators or to an emulator.
     static func frontmostDeviceWindow(
-        in windows: [OnScreenWindow], simulatorPID: pid_t?, emulatorPIDs: Set<pid_t>
+        in windows: [OnScreenWindow], simulatorPIDs: Set<pid_t>, emulatorPIDs: Set<pid_t>
     ) -> OnScreenWindow? {
         windows.first { window in
-            (window.ownerPID == simulatorPID || emulatorPIDs.contains(window.ownerPID))
+            (simulatorPIDs.contains(window.ownerPID) || emulatorPIDs.contains(window.ownerPID))
                 && window.layer == 0
                 && window.alpha > 0
                 && min(window.bounds.width, window.bounds.height) >= SimulatorWindowPicker.minimumShortSide
