@@ -25,6 +25,7 @@ echo "== build (Release, universal)"
 # A clean products directory, so the embed step can only pick up the Release
 # simulator dylibs built right now.
 rm -rf "$DERIVED/Build/Products"
+mkdir -p "$DERIVED"   # the build's log is written beside it
 xcodebuild -project "$ROOT/Voly.xcodeproj" -scheme Voly -configuration Release \
     -destination 'generic/platform=macOS' -derivedDataPath "$DERIVED" \
     ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
