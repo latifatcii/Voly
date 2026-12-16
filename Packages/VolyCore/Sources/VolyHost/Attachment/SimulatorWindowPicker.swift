@@ -21,9 +21,9 @@ public struct OnScreenWindow: Equatable, Sendable {
     }
 }
 
-/// Finds the simulator the user is working in: the Simulator app's device
-/// window that is frontmost in the window server's z-order, i.e. the one
-/// most recently focused.
+/// Finds the simulator the user is working in: the device window of
+/// Simulator.app or Device Hub that is frontmost in the window server's
+/// z-order, i.e. the one most recently focused.
 ///
 /// The window list needs no Accessibility (or Screen Recording) permission
 /// for geometry, so docking next to the Simulator works without either.
@@ -33,10 +33,14 @@ public enum SimulatorWindowPicker {
     static let minimumShortSide: CGFloat = 180
     static let minimumLongSide: CGFloat = 300
 
-    /// - Parameter windows: on-screen windows, front to back.
-    public static func frontmostDeviceWindow(in windows: [OnScreenWindow], simulatorPID: pid_t) -> OnScreenWindow? {
+    /// - Parameters:
+    ///   - windows: on-screen windows, front to back.
+    ///   - simulatorPIDs: the running apps that show simulators (`SimulatorHostApp`).
+    public static func frontmostDeviceWindow(
+        in windows: [OnScreenWindow], simulatorPIDs: Set<pid_t>
+    ) -> OnScreenWindow? {
         windows.first { window in
-            window.ownerPID == simulatorPID
+            simulatorPIDs.contains(window.ownerPID)
                 && window.layer == 0
                 && window.alpha > 0
                 && min(window.bounds.width, window.bounds.height) >= minimumShortSide

@@ -20,7 +20,7 @@ final class SimulatorWindowPickerTests: XCTestCase {
             window(simulator, 95, 55, 456, 972),             // iPhone 16 Pro
             window(simulator, 1321, 102, 155, 515),          // Apple TV Remote
         ]
-        let picked = SimulatorWindowPicker.frontmostDeviceWindow(in: windows, simulatorPID: simulator)
+        let picked = SimulatorWindowPicker.frontmostDeviceWindow(in: windows, simulatorPIDs: [simulator])
         XCTAssertEqual(picked?.bounds, CGRect(x: 551, y: 33, width: 456, height: 972))
     }
 
@@ -29,15 +29,15 @@ final class SimulatorWindowPickerTests: XCTestCase {
             window(simulator, 95, 55, 456, 972),             // iPhone 16 Pro now in front
             window(simulator, 551, 33, 456, 972),
         ]
-        let picked = SimulatorWindowPicker.frontmostDeviceWindow(in: windows, simulatorPID: simulator)
+        let picked = SimulatorWindowPicker.frontmostDeviceWindow(in: windows, simulatorPIDs: [simulator])
         XCTAssertEqual(picked?.bounds.minX, 95)
     }
 
     func test_accepts_landscape_and_scaled_down_devices() {
         XCTAssertNotNil(SimulatorWindowPicker.frontmostDeviceWindow(
-            in: [window(simulator, 0, 0, 972, 456)], simulatorPID: simulator))
+            in: [window(simulator, 0, 0, 972, 456)], simulatorPIDs: [simulator]))
         XCTAssertNotNil(SimulatorWindowPicker.frontmostDeviceWindow(
-            in: [window(simulator, 0, 0, 228, 486)], simulatorPID: simulator))
+            in: [window(simulator, 0, 0, 228, 486)], simulatorPIDs: [simulator]))
     }
 
     func test_ignores_windows_that_are_not_devices() {
@@ -48,7 +48,7 @@ final class SimulatorWindowPickerTests: XCTestCase {
             window(simulator, 0, 0, 456, 972, alpha: 0),     // invisible
             window(other, 0, 0, 456, 972),                   // right size, wrong app
         ]
-        XCTAssertNil(SimulatorWindowPicker.frontmostDeviceWindow(in: windows, simulatorPID: simulator))
+        XCTAssertNil(SimulatorWindowPicker.frontmostDeviceWindow(in: windows, simulatorPIDs: [simulator]))
     }
 
     func test_cocoa_frame_flips_the_vertical_axis() {

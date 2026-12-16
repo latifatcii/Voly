@@ -85,9 +85,9 @@ final class GlobalHotkey {
 
 /// A hotkey that only exists while one of the given apps is frontmost.
 ///
-/// Used for ⌘E: next to the Simulator it shows and hides Voly, but in Xcode,
-/// Finder and everything else ⌘E keeps its own meaning, because the hotkey
-/// isn't registered there at all.
+/// Used for ⌘E: next to the Simulator or Device Hub it shows and hides
+/// Voly, but in Xcode, Finder and everything else ⌘E keeps its own meaning,
+/// because the hotkey isn't registered there at all.
 @MainActor
 final class FrontmostAppHotkey {
     private let keyCode: UInt32
@@ -144,8 +144,7 @@ enum HotkeyDefaults {
     static let keyCode: UInt32 = UInt32(kVK_ANSI_V)
     static let modifiers: UInt32 = UInt32(controlKey | optionKey | cmdKey)
 
-    // ⌘E — only while the Simulator (or Voly itself) is frontmost.
+    // ⌘E — only while an app showing simulators (or Voly itself) is frontmost.
     static let simulatorKeyCode: UInt32 = UInt32(kVK_ANSI_E)
     static let simulatorModifiers: UInt32 = UInt32(cmdKey)
-    static let simulatorBundleIdentifier = "com.apple.iphonesimulator"
 }

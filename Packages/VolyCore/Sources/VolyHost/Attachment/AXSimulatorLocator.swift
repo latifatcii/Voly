@@ -10,28 +10,37 @@ nonisolated(unsafe) private let log = Logger(subsystem: "com.latifatci.Voly", ca
 /// Production `SimulatorLocator`.
 ///
 /// Both lookups target the simulator the user is working in — the device
-/// window most recently focused — not just any Simulator window.
+/// window most recently focused, in Simulator.app or in Device Hub — not
+/// just any window of theirs.
 /// - The window *frame* (for docking) comes from the window server and
 ///   needs no permission.
 /// - The iOS *screen region* inside it (for hover measurement) comes from
 ///   the Accessibility API and needs Voly to be granted Accessibility in
 ///   System Settings → Privacy & Security.
 public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
-    private static let simulatorBundleID = "com.apple.iphonesimulator"
-
     public init() {}
 
-    public func frontmostSimulatorFrame() -> CGRect? {
-        guard let app = NSRunningApplication.runningApplications(
-            withBundleIdentifier: Self.simulatorBundleID
-        ).first else {
-            return nil
+    /// The app whose device window is in front, with that window when the
+    /// window server lists one. Simulator.app and Device Hub can both be
+    /// running; the one the user touched last wins.
+    private func frontmostHost() -> (app: NSRunningApplication, window: OnScreenWindow?)? {
+        let hosts = SimulatorHostApp.running()
+        guard !hosts.isEmpty else { return nil }
+        let window = SimulatorWindowPicker.frontmostDeviceWindow(
+            in: SimulatorWindowPicker.onScreenWindows(),
+            simulatorPIDs: Set(hosts.map(\.processIdentifier))
+        )
+        if let window, let owner = hosts.first(where: { $0.processIdentifier == window.ownerPID }) {
+            return (owner, window)
         }
+        return (hosts.first(where: \.isActive) ?? hosts[0], nil)
+    }
+
+    public func frontmostSimulatorFrame() -> CGRect? {
+        guard let (app, frontmost) = frontmostHost() else { return nil }
 
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        if let frontmost = SimulatorWindowPicker.frontmostDeviceWindow(
-            in: SimulatorWindowPicker.onScreenWindows(), simulatorPID: app.processIdentifier
-        ) {
+        if let frontmost {
             return SimulatorWindowPicker.cocoaFrame(for: frontmost.bounds, primaryScreenHeight: primaryHeight)
         }
 
@@ -42,7 +51,7 @@ public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
               let windows = windowsRef as? [AXUIElement],
-              let window = activeWindow(of: axApp, pid: app.processIdentifier, among: windows)
+              let window = activeWindow(of: axApp, frontmost: nil, among: windows)
         else {
             return nil
         }
@@ -61,14 +70,13 @@ public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
         return CGRect(x: position.x, y: cocoaY, width: size.width, height: size.height)
     }
 
-    /// Used to emit the AX tree dump once per process for diagnostics.
-    nonisolated(unsafe) private static var didDumpTree = false
+    /// The apps whose AX tree was already written to the log, once each
+    /// per process, for diagnostics.
+    nonisolated(unsafe) private static var dumpedTrees: Set<String> = []
 
-    public func iosScreenRegionInScreen() -> IosScreenBoundsOnScreen? {
-        guard let app = NSRunningApplication.runningApplications(
-            withBundleIdentifier: Self.simulatorBundleID
-        ).first else {
-            log.info("iosScreenRegionInScreen: Simulator not running")
+    public func iosScreenRegionInScreen(displaySize: CGSize?) -> IosScreenBoundsOnScreen? {
+        guard let (app, frontmost) = frontmostHost() else {
+            log.info("iosScreenRegionInScreen: neither Simulator nor Device Hub is running")
             return nil
         }
 
@@ -81,7 +89,7 @@ public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
             log.info("iosScreenRegionInScreen: AXWindows attribute unavailable (Accessibility denied?)")
             return nil
         }
-        guard let window = activeWindow(of: axApp, pid: app.processIdentifier, among: windows) else {
+        guard let window = activeWindow(of: axApp, frontmost: frontmost, among: windows) else {
             log.info("iosScreenRegionInScreen: no usable simulator window (found \(windows.count) window(s))")
             return nil
         }
@@ -93,15 +101,19 @@ public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
 
         // One-shot dump of the AX tree so we can iterate on the heuristic
         // without guessing.
-        if !Self.didDumpTree {
-            Self.didDumpTree = true
-            log.notice("=== AX tree dump (sim window \(String(describing: windowRect), privacy: .public)) ===")
+        let bundleID = app.bundleIdentifier ?? "?"
+        if Self.dumpedTrees.insert(bundleID).inserted {
+            log.notice("=== AX tree dump (\(bundleID, privacy: .public) window \(String(describing: windowRect), privacy: .public)) ===")
             dumpTree(window, depth: 0)
             log.notice("=== end AX tree dump ===")
         }
 
-        guard let screenRect = findIosScreenRect(inside: window, windowRect: windowRect) else {
-            log.info("iosScreenRegionInScreen: no candidate rect matched the heuristic inside window")
+        let kind: IosScreenRegionFinder.WindowKind =
+            bundleID == SimulatorHostApp.deviceHubBundleIdentifier ? .deviceAmongOtherContent : .deviceOnly
+        guard let screenRect = IosScreenRegionFinder.displayFrame(
+            inWindow: snapshot(of: window, depth: 0), displaySize: displaySize, kind: kind
+        ) else {
+            log.info("iosScreenRegionInScreen: nothing in the window looks like the device's display")
             return nil
         }
 
@@ -118,18 +130,19 @@ public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
     }
 
     private func dumpTree(_ element: AXUIElement, depth: Int) {
-        guard depth < 12 else { return }
-        var roleRef: CFTypeRef?
-        _ = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
-        let role = roleRef as? String ?? "?"
-
-        var subroleRef: CFTypeRef?
-        _ = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef)
-        let subrole = subroleRef as? String ?? ""
-
-        var idRef: CFTypeRef?
-        _ = AXUIElementCopyAttributeValue(element, kAXIdentifierAttribute as CFString, &idRef)
-        let axid = idRef as? String ?? ""
+        guard depth < 20 else { return }
+        func string(_ attribute: String) -> String {
+            var ref: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(element, attribute as CFString, &ref)
+            return ref as? String ?? ""
+        }
+        let role = string(kAXRoleAttribute)
+        let subrole = string(kAXSubroleAttribute)
+        let axid = string(kAXIdentifierAttribute)
+        // What it is called, for telling a device list from a display;
+        // never what an app shows inside the display.
+        let label = depth < 6 ? [string(kAXTitleAttribute), string(kAXDescriptionAttribute)]
+            .filter { !$0.isEmpty }.joined(separator: " / ") : ""
 
         let pos = axPoint(element, attribute: kAXPositionAttribute)
         let size = axSize(element, attribute: kAXSizeAttribute)
@@ -138,8 +151,10 @@ public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
         let posStr = pos.map { "(\(Int($0.x)),\(Int($0.y)))" } ?? "(?,?)"
         let idStr = axid.isEmpty ? "" : " id=\(axid)"
         let subStr = subrole.isEmpty ? "" : " sub=\(subrole)"
-        log.notice("\(indent, privacy: .public)\(role, privacy: .public)\(subStr, privacy: .public)\(idStr, privacy: .public) \(posStr, privacy: .public) \(sizeStr, privacy: .public)")
+        let labelStr = label.isEmpty ? "" : " “\(label.prefix(60))”"
+        log.notice("\(indent, privacy: .public)\(role.isEmpty ? "?" : role, privacy: .public)\(subStr, privacy: .public)\(idStr, privacy: .public)\(labelStr, privacy: .public) \(posStr, privacy: .public) \(sizeStr, privacy: .public)")
 
+        guard IosScreenRegionFinder.isWorthLookingInto(role: role, subrole: subrole) else { return }
         var childrenRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
            let children = childrenRef as? [AXUIElement] {
@@ -157,63 +172,38 @@ public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
         return CGRect(origin: pos, size: size)
     }
 
-    /// Depth-first search for the largest AXImage inside the window. The
-    /// Simulator renders iOS as an image element nested several layers deep
-    /// inside the window's view hierarchy.
-    private func findIosScreenRect(inside window: AXUIElement, windowRect: CGRect) -> CGRect? {
-        var best: CGRect?
-        walkAX(window, windowRect: windowRect, best: &best, depth: 0)
-        return best
-    }
-
-    private func walkAX(_ element: AXUIElement, windowRect: CGRect, best: inout CGRect?, depth: Int) {
-        guard depth < 20 else { return }
-
+    /// The element and everything under it, as `IosScreenRegionFinder` reads it.
+    private func snapshot(of element: AXUIElement, depth: Int) -> AXElementSnapshot {
         var roleRef: CFTypeRef?
         _ = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
+        var subroleRef: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef)
+        var frame: CGRect?
+        if let position = axPoint(element, attribute: kAXPositionAttribute),
+           let size = axSize(element, attribute: kAXSizeAttribute) {
+            frame = CGRect(origin: position, size: size)
+        }
         let role = roleRef as? String ?? ""
-
-        // Skip the window itself (we want children, not the whole window).
-        // Skip obvious chrome: toolbars, buttons, etc.
-        let isChrome = (role == "AXWindow" && depth == 0)
-            || role == "AXToolbar"
-            || role == "AXButton"
-            || role == "AXMenuBar"
-            || role == "AXStaticText"
-
-        if !isChrome {
-            if let pos = axPoint(element, attribute: kAXPositionAttribute),
-               let size = axSize(element, attribute: kAXSizeAttribute),
-               size.width > 100, size.height > 100 {
-                let rect = CGRect(origin: pos, size: size)
-                // Must be strictly inside the window (not the window itself)
-                // and smaller than it.
-                let isInside = windowRect.contains(rect)
-                    && rect.size != windowRect.size
-                if isInside {
-                    if best == nil || rect.width * rect.height > best!.width * best!.height {
-                        best = rect
-                    }
-                }
-            }
-        }
-
+        let subrole = subroleRef as? String ?? ""
+        var children: [AXElementSnapshot] = []
         var childrenRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-           let children = childrenRef as? [AXUIElement] {
-            for child in children {
-                walkAX(child, windowRect: windowRect, best: &best, depth: depth + 1)
-            }
+        // Every element is a round trip to the other app, and under the
+        // display hangs the whole of the running iOS app.
+        if depth < 20, IosScreenRegionFinder.isWorthLookingInto(role: role, subrole: subrole),
+           AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let elements = childrenRef as? [AXUIElement] {
+            children = elements.map { snapshot(of: $0, depth: depth + 1) }
         }
+        return AXElementSnapshot(role: role, subrole: subrole, frame: frame, children: children)
     }
 
     /// The Accessibility element for the simulator window the user is
     /// working in: the one matching the frontmost device window, else the
     /// app's focused or main window, else the first usable one.
-    private func activeWindow(of axApp: AXUIElement, pid: pid_t, among windows: [AXUIElement]) -> AXUIElement? {
-        if let frontmost = SimulatorWindowPicker.frontmostDeviceWindow(
-            in: SimulatorWindowPicker.onScreenWindows(), simulatorPID: pid
-        ) {
+    private func activeWindow(
+        of axApp: AXUIElement, frontmost: OnScreenWindow?, among windows: [AXUIElement]
+    ) -> AXUIElement? {
+        if let frontmost {
             let match = windows.first { window in
                 guard let frame = windowFrameTopLeft(window) else { return false }
                 return abs(frame.minX - frontmost.bounds.minX) < 2 && abs(frame.minY - frontmost.bounds.minY) < 2

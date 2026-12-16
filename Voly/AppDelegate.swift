@@ -59,6 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installTerminationSignals()
         if scripted {
             coordinator?.showInspector()
+        } else {
+            coordinator?.startAutomaticUpdateChecks()
         }
         #if DEBUG
         if scripted, let path = environment["VOLY_SCRIPTED_SNAPSHOT"] {
