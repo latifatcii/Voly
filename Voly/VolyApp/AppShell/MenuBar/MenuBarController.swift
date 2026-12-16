@@ -12,6 +12,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let integrationMenu = NSMenu()
     private let agentsItem = NSMenuItem(title: "AI Agents", action: nil, keyEquivalent: "")
     private let agentsMenu = NSMenu()
+    private let updateItem = NSMenuItem(title: "Check for Updates…", action: nil, keyEquivalent: "")
+    private let automaticUpdatesItem = NSMenuItem(
+        title: "Check for Updates Automatically", action: nil, keyEquivalent: "")
 
     var onToggle: () -> Void
     var onQuit: () -> Void
@@ -25,6 +28,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     var onSetIntegratesAllSimulators: (Bool) -> Void = { _ in }
     /// What AI agents may do through Voly (MCP), read each time the submenu opens.
     var agentAccess: MCPService?
+    /// Checking for and installing newer releases; its menu items follow it.
+    var updates: UpdateController? {
+        didSet {
+            updates?.onChange = { [weak self] in self?.refreshUpdateItems() }
+            refreshUpdateItems()
+        }
+    }
 
     var isInspectorVisible: Bool = false {
         didSet { showHideItem.title = isInspectorVisible ? "Hide Inspector" : "Show Inspector" }
@@ -85,6 +95,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let aboutItem = NSMenuItem(title: "About Voly", action: #selector(aboutSelected), keyEquivalent: "")
         aboutItem.target = self
         menu.addItem(aboutItem)
+
+        updateItem.target = self
+        updateItem.action = #selector(updateSelected)
+        menu.addItem(updateItem)
+        automaticUpdatesItem.target = self
+        automaticUpdatesItem.action = #selector(automaticUpdatesSelected(_:))
+        automaticUpdatesItem.toolTip = "Ask GitHub once a day whether a newer Voly has been released. Nothing is installed without asking."
+        menu.addItem(automaticUpdatesItem)
+
+        menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit Voly", action: #selector(quitSelected), keyEquivalent: "q")
         quitItem.target = self
@@ -212,6 +232,20 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func allSimulatorsSelected(_ sender: NSMenuItem) {
         onSetIntegratesAllSimulators(sender.state != .on)
+    }
+
+    // MARK: - Updates
+
+    private func refreshUpdateItems() {
+        updateItem.title = updates?.menuTitle ?? "Check for Updates…"
+        automaticUpdatesItem.state = updates?.automaticChecks == true ? .on : .off
+    }
+
+    @objc private func updateSelected() { updates?.checkOrInstallSelected() }
+
+    @objc private func automaticUpdatesSelected(_ sender: NSMenuItem) {
+        updates?.automaticChecks = sender.state != .on
+        refreshUpdateItems()
     }
 
     @objc private func showHideSelected() { onToggle() }

@@ -19,6 +19,7 @@ final class AppCoordinator {
     private var simulatorHotkey: FrontmostAppHotkey?
     private var attachmentObservation: Task<Void, Never>?
     private var relaunchInFlight = false
+    private let updates = UpdateController()
 
     init(session: InspectorSession) {
         self.session = session
@@ -93,6 +94,11 @@ final class AppCoordinator {
         // Android emulators: does nothing unless adb is installed and its
         // server is already running.
         session.android.start()
+    }
+
+    /// Not part of `start()`: a scripted run asks nobody anything.
+    func startAutomaticUpdateChecks() {
+        updates.startAutomaticChecks()
     }
 
     private func placeInspector() {
@@ -179,6 +185,7 @@ final class AppCoordinator {
             self?.simulators.preference.allSimulators ?? true
         }
         menuBar.agentAccess = session.agentAccess
+        menuBar.updates = updates
         menuBar.onSetIntegratesAllSimulators = { [weak self] all in
             Task { @MainActor [weak self] in await self?.simulators.setIntegratesAllSimulators(all) }
         }
