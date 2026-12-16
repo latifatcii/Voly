@@ -57,6 +57,8 @@ nonisolated final class UpdateDownload: NSObject, URLSessionDownloadDelegate, @u
                     self.session = session
                 }
                 task.resume()
+                // Cancelled before there was a task to cancel.
+                if Task.isCancelled { task.cancel() }
             }
         } onCancel: {
             lock.withLock { task }?.cancel()
