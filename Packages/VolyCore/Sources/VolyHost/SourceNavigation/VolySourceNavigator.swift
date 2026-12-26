@@ -9,6 +9,8 @@ public struct SourceLocation: Equatable, Sendable, Identifiable {
     /// Where the line number came from — shown to the user so a jump is
     /// never presented as more exact than it is.
     public enum LineOrigin: Equatable, Sendable {
+        /// A literal accessibility identifier, test tag or layout resource ID.
+        case identifier
         /// The type's declaration, found in the file debug info pointed at.
         case declaration
         /// First line of this method, straight from the line table.
@@ -65,6 +67,7 @@ public struct SourceLookup: Equatable, Sendable {
     /// *other* classes (owners further up) are alternatives, not ambiguity.
     public var isAmbiguous: Bool {
         guard let best = locations.first else { return false }
+        if best.lineOrigin == .identifier { return locations.count > 1 }
         return locations.filter { $0.className == best.className && $0.role == best.role }.count > 1
     }
 }

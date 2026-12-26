@@ -52,18 +52,27 @@ public final class SnapshotBuilder {
     }
 
     public func snapshot(for id: ObjectID, maxDepth: Int) throws -> ViewNode {
-        guard let view = registry.object(for: id) as? UIView else {
-            throw InspectorError.objectGone(id)
+        let target = try registry.target(for: id)
+        if let element = target.element {
+            return accessibilitySnapshot(element, host: target.view, id: id)
         }
-        return snapshot(view: view, remainingDepth: maxDepth)
+        return snapshot(view: target.view, remainingDepth: maxDepth)
     }
 
     public func snapshot(view: UIView, remainingDepth: Int) -> ViewNode {
         let visibleSubviews = view.subviews.filter { !$0.isVolyOverlay }
-        let childIDs = visibleSubviews.map { registry.id(for: $0) }
-        let inline: [ViewNode]? = remainingDepth > 0
+        var childIDs = visibleSubviews.map { registry.id(for: $0) }
+        var inline: [ViewNode]? = remainingDepth > 0
             ? visibleSubviews.map { snapshot(view: $0, remainingDepth: remainingDepth - 1) }
             : nil
+        if registry.includesSwiftUI, ScreenDescriber.drawsItsOwnContent(view),
+           let elements = ScreenDescriber(registry: registry).accessibilityElements(of: view) {
+            for element in elements {
+                guard let id = element.id else { continue }
+                childIDs.append(id)
+                inline?.append(accessibilitySnapshot(element, host: view, id: id))
+            }
+        }
 
         return ViewNode(
             id: registry.id(for: view),
@@ -85,11 +94,59 @@ public final class SnapshotBuilder {
             childrenInline: inline,
             classInheritance: Self.inheritanceChain(of: view),
             hasNonIdentityTransform: !CATransform3DIsIdentity(view.layer.transform),
-            windowFrame: CGRectCodable(view.convert(view.bounds, to: nil))
+            windowFrame: CGRectCodable(view.convert(view.bounds, to: nil)),
+            label: Self.searchLabel(view)
+        )
+    }
+
+    /// Never read the private UILabel descendants of a secure editor.
+    private static func searchLabel(_ view: UIView) -> String? {
+        guard !RuntimeScanner.isSecure(view) else { return nil }
+        let text: String?
+        switch view {
+        case let label as UILabel: text = label.text
+        case let button as UIButton: text = button.configuration?.title ?? button.currentTitle
+        case let field as UITextField: text = field.hasText ? field.text : field.placeholder
+        case let textView as UITextView: text = textView.text
+        default: text = nil
+        }
+        let label = text?.isEmpty == false ? text : (view.isAccessibilityElement ? view.accessibilityLabel : nil)
+        guard let label, !label.isEmpty else { return nil }
+        return String(label.prefix(512))
+    }
+
+    private static let placeholderLayer = LayerProps(caLayer: CALayer())
+
+    private func accessibilitySnapshot(
+        _ element: AccessibilityElementDescription, host: UIView, id: ObjectID
+    ) -> ViewNode {
+        let frame = host.convert(element.frame.cg, from: nil)
+        return ViewNode(
+            id: id, className: element.nodeName, moduleName: "SwiftUI",
+            accessibilityIdentifier: element.identifier,
+            owningViewControllerID: host.volyOwningVC.map { registry.id(for: $0) },
+            frame: CGRectCodable(frame), bounds: CGRectCodable(CGRect(origin: .zero, size: frame.size)),
+            center: CGPointCodable(CGPoint(x: frame.midX, y: frame.midY)),
+            isHidden: false, alpha: 1, layer: Self.placeholderLayer, tintColor: nil, clipsToBounds: false,
+            contentMode: 0, constraintIDs: [], childIDs: [], childrenInline: [],
+            windowFrame: element.frame, label: element.label ?? element.value
         )
     }
 
     public func propertyBag(for id: ObjectID) throws -> PropertyBag {
+        if let (_, element) = try registry.accessibilityNode(for: id) {
+            let fields: [(String, String?)] = [
+                ("kind", "SwiftUI accessibility element"), ("label", element.label),
+                ("value", element.value), ("identifier", element.identifier),
+                ("traits", element.traits.joined(separator: ", "))
+            ]
+            let descriptors = fields.compactMap { name, value -> CustomPropDescriptor? in
+                guard let value, !value.isEmpty else { return nil }
+                return CustomPropDescriptor(name: name, declaredType: .string, isReadOnly: true,
+                    source: .registered, currentValue: .string(value))
+            }
+            return PropertyBag(objectID: id, view: [:], layer: [:], custom: descriptors)
+        }
         guard let view = registry.object(for: id) as? UIView else {
             throw InspectorError.objectGone(id)
         }
@@ -122,6 +179,7 @@ public final class SnapshotBuilder {
     }
 
     public func constraints(for id: ObjectID) throws -> [ConstraintNode] {
+        if try registry.accessibilityNode(for: id) != nil { return [] }
         guard let view = registry.object(for: id) as? UIView else {
             throw InspectorError.objectGone(id)
         }
@@ -179,6 +237,13 @@ public final class SnapshotBuilder {
         let parts = full.split(separator: ".").dropLast()
         let joined = parts.joined(separator: ".")
         return joined.isEmpty ? nil : joined
+    }
+}
+
+extension AccessibilityElementDescription {
+    var nodeName: String {
+        let role = traits.first(where: { $0 != "selected" && $0 != "disabled" }) ?? "element"
+        return "SwiftUI." + role.prefix(1).uppercased() + role.dropFirst()
     }
 }
 

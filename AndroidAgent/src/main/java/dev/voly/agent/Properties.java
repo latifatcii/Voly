@@ -133,12 +133,17 @@ final class Properties {
     private List<Entry> entries(View view) {
         float density = Ui.density();
         List<Entry> list = new ArrayList<>();
+        boolean secure = ScreenDescriber.isSecure(view);
 
         // What the view is.
         if (view instanceof TextView) {
             TextView text = (TextView) view;
-            list.add(string("text", text.getText(), false));
-            list.add(string("hint", text.getHint(), false));
+            if (secure) {
+                list.add(string("text", "(secure text)", true));
+            } else {
+                list.add(string("text", text.getText(), false));
+                list.add(string("hint", text.getHint(), false));
+            }
             list.add(number("textSize", textSizeSp(text)));
             list.add(new Entry("textColor", "color", false, "registered", Json.propColor(text.getCurrentTextColor())));
             list.add(integer("maxLines", text.getMaxLines() == Integer.MAX_VALUE ? 0 : text.getMaxLines()));
@@ -167,7 +172,8 @@ final class Properties {
         if (view instanceof ViewGroup) {
             list.add(bool("clipToPadding", ((ViewGroup) view).getClipToPadding()));
         }
-        list.addAll(beanProperties(view));
+        // An app-defined getter or accessibility label can mirror the password.
+        if (!secure) list.addAll(beanProperties(view));
 
         // How it is laid out.
         list.add(string("visibility", visibilityName(view.getVisibility()), false));
@@ -209,7 +215,7 @@ final class Properties {
         list.add(number("scaleY", view.getScaleY()));
         list.add(bool("isClickable", view.isClickable()));
         list.add(bool("isSelected", view.isSelected()));
-        list.add(string("contentDescription", view.getContentDescription(), false));
+        if (!secure) list.add(string("contentDescription", view.getContentDescription(), false));
         String resource = Snapshots.resourceName(view);
         if (resource != null) list.add(string("resourceId", "@id/" + resource, true));
         return list;
@@ -469,6 +475,10 @@ final class Properties {
     }
 
     private void applyCustom(View view, String name, JSONObject value) throws AgentError {
+        if (ScreenDescriber.isSecure(view)
+            && (name.equals("text") || name.equals("hint") || name.equals("contentDescription"))) {
+            throw AgentError.unsupportedProperty(name);
+        }
         float density = Ui.density();
         ViewGroup.LayoutParams params = view.getLayoutParams();
         switch (name) {
@@ -603,6 +613,7 @@ final class Properties {
             ((ViewGroup) view).setClipToPadding(Json.propBool(value));
             return;
         }
+        if (ScreenDescriber.isSecure(view)) throw AgentError.unsupportedProperty(name);
         applyBean(view, name, value);
     }
 

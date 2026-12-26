@@ -9,6 +9,16 @@ struct UserDefaultsPanel: View {
     @State private var newKey = ""
     @State private var newValue = ""
 
+    @State private var search = ""
+    @State private var type = ValueType.string
+    @State private var saving = false
+    @State private var pendingDelete: UserDefaultsItem?
+
+    private enum ValueType: String, CaseIterable { case string, int, double, bool }
+    private var filtered: [UserDefaultsItem] {
+        session.state.userDefaults.filter { search.isEmpty || $0.key.localizedCaseInsensitiveContains(search) }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
@@ -22,8 +32,9 @@ struct UserDefaultsPanel: View {
                         }
                         .volyCard()
                     }
+                    VolyTextField("Search keys", text: $search)
                     VolySection("Keys") {
-                        Text("\(session.state.userDefaults.count)")
+                        Text("\(filtered.count)")
                             .font(VolyTheme.code(10.5))
                             .foregroundStyle(VolyTheme.faint)
                     } content: {
@@ -34,7 +45,7 @@ struct UserDefaultsPanel: View {
                                 .volyCard()
                         } else {
                             LazyVStack(spacing: 0) {
-                                ForEach(Array(session.state.userDefaults.enumerated()), id: \.element.id) { index, item in
+                                ForEach(Array(filtered.enumerated()), id: \.element.id) { index, item in
                                     if index > 0 { VolyTheme.hairline.frame(height: 1) }
                                     row(item)
                                 }
@@ -47,6 +58,19 @@ struct UserDefaultsPanel: View {
             }
             VolyTheme.hairline.frame(height: 1)
             addRow
+        }
+        .disabled(saving || session.state.activePeerID == nil)
+        .alert("Delete preference?", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }), presenting: pendingDelete) { item in
+            Button("Delete", role: .destructive) {
+                let peer = session.state.activePeerID
+                Task {
+                    guard session.state.activePeerID == peer else { return }
+                    await session.deleteUserDefault(suite: item.suite.isEmpty ? nil : item.suite, key: item.key)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            Text("\(item.key) · \(item.suite.isEmpty ? "Standard defaults" : item.suite)")
         }
     }
 
@@ -67,7 +91,7 @@ struct UserDefaultsPanel: View {
             Spacer(minLength: 6)
             VolyChip(text: item.type.rawValue)
             Button(role: .destructive) {
-                Task { await session.deleteUserDefault(suite: item.suite.isEmpty ? nil : item.suite, key: item.key) }
+                pendingDelete = item
             } label: {
                 Image(systemName: "trash")
                     .font(.system(size: 11))
@@ -82,12 +106,15 @@ struct UserDefaultsPanel: View {
 
     private var addRow: some View {
         HStack(spacing: 8) {
+            Picker("Type", selection: $type) {
+                ForEach(ValueType.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.labelsHidden().frame(width: 83).controlSize(.small)
             VolyTextField("Key", text: $newKey)
             VolyTextField("Value", text: $newValue).onSubmit(save)
             Button("Save", action: save)
                 .buttonStyle(VolyTextButtonStyle())
-                .disabled(newKey.isEmpty)
-                .help("Add the key, or replace its value")
+                .disabled(newKey.isEmpty || typedValue == nil || saving)
+                .help(typedValue == nil ? "Enter a valid \(type.rawValue)" : "Save in \(suite.isEmpty ? "standard defaults" : suite)")
         }
         .padding(VolyTheme.gutter)
         .background(VolyTheme.chrome.opacity(0.55))
@@ -98,22 +125,27 @@ struct UserDefaultsPanel: View {
     }
 
     private func save() {
-        guard !newKey.isEmpty else { return }
-        let suiteValue = suite.isEmpty ? nil : suite
-        let request = UserDefaultsSetRequest(suite: suiteValue, key: newKey, value: bestValue(for: newValue))
+        guard !newKey.isEmpty, let value = typedValue, !saving else { return }
+        let peer = session.state.activePeerID
+        let request = UserDefaultsSetRequest(suite: suite.isEmpty ? nil : suite, key: newKey, value: value)
+        saving = true
         Task {
-            await session.setUserDefault(request)
+            defer { saving = false }
+            guard session.state.activePeerID == peer, await session.setUserDefault(request) else { return }
             newKey = ""
             newValue = ""
         }
     }
 
-    private func bestValue(for text: String) -> PropValue {
-        if text == "true" { return .bool(true) }
-        if text == "false" { return .bool(false) }
-        if let i = Int64(text) { return .int(i) }
-        if let d = Double(text) { return .double(d) }
-        return .string(text)
+    private var typedValue: PropValue? {
+        switch type {
+        case .string: return .string(newValue)
+        case .bool: return Bool(newValue.lowercased()).map(PropValue.bool)
+        case .int: return Int64(newValue).map(PropValue.int)
+        case .double:
+            guard let d = Double(newValue), d.isFinite else { return nil }
+            return .double(d)
+        }
     }
 
     private func describe(_ v: PropValue) -> String {

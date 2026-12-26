@@ -51,6 +51,7 @@ public struct AndroidDirectInspector: MCPInspecting {
 
     private let integration: AndroidIntegration
     private let serials: Set<String>?
+    private let packageFilter: String?
     private let sender: Sender
     private let recent = RecentSnapshot()
 
@@ -70,7 +71,8 @@ public struct AndroidDirectInspector: MCPInspecting {
     }
 
     /// - Parameter serials: only these devices, when set.
-    public init(integration: AndroidIntegration, serials: Set<String>? = nil, send: @escaping Sender) {
+    public init(integration: AndroidIntegration, serials: Set<String>? = nil, packageFilter: String? = nil, send: @escaping Sender) {
+        self.packageFilter = packageFilter
         self.integration = integration
         self.serials = serials
         self.sender = send
@@ -80,7 +82,9 @@ public struct AndroidDirectInspector: MCPInspecting {
 
     private func snapshot(maxAge: TimeInterval = 3) async -> AndroidSnapshot {
         if let cached = await recent.get(maxAge: maxAge) { return cached }
-        let fresh = await integration.refresh(wantsDevice: { _ in true }, allowsApp: { _ in true }, only: serials)
+        let fresh = await integration.refresh(
+            wantsDevice: { _ in true }, allowsApp: { packageFilter == nil || $0 == packageFilter }, only: serials
+        )
         await recent.set(fresh)
         return fresh
     }

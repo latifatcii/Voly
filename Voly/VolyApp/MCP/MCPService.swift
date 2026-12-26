@@ -27,12 +27,17 @@ final class MCPService {
 
     /// Agents may read from apps at all.
     var isEnabled: Bool {
-        didSet { defaults.set(isEnabled, forKey: Self.enabledKey) }
+        didSet { defaults.set(isEnabled, forKey: Self.enabledKey); temporaryWriteTarget = nil }
     }
     /// Agents may also change the running app (properties, constraints,
     /// navigation, language, defaults, relaunch).
     var allowsChanges: Bool {
-        didSet { defaults.set(allowsChanges, forKey: Self.changesKey) }
+        didSet { defaults.set(allowsChanges, forKey: Self.changesKey); temporaryWriteTarget = nil }
+    }
+    var temporaryWriteTarget: String?
+    var activeTarget: String? { session?.state.activePeerID }
+    var showsPreferenceValues: Bool {
+        didSet { defaults.set(showsPreferenceValues, forKey: "voly.mcp.preferenceValues") }
     }
     private(set) var lastToolCall: ToolCall?
     private(set) var toolCallCount = 0
@@ -45,9 +50,14 @@ final class MCPService {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        // Both on unless the user said otherwise.
-        isEnabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
-        allowsChanges = defaults.object(forKey: Self.changesKey) as? Bool ?? true
+        #if DEBUG
+        let scripted = ScriptedRun.simulators != nil && ProcessInfo.processInfo.environment["VOLY_SCRIPTED_RUN"] == "1"
+        #else
+        let scripted = false
+        #endif
+        isEnabled = scripted || (defaults.object(forKey: Self.enabledKey) as? Bool ?? true)
+        allowsChanges = scripted || defaults.bool(forKey: Self.changesKey)
+        showsPreferenceValues = scripted || defaults.bool(forKey: "voly.mcp.preferenceValues")
     }
 
     var access: MCPAccess {
@@ -61,7 +71,8 @@ final class MCPService {
         let server = MCPServer(
             name: "voly", title: "Voly", version: MCPRelay.appVersion,
             instructions: MCPToolbox.instructions,
-            provider: MCPToolbox(inspector: MCPSessionBridge(service: self, session: session))
+            provider: MCPToolbox(inspector: MCPSessionBridge(service: self, session: session),
+                                 editHistory: session.editHistory, lab: session.lab)
         )
         let listener = MCPSocketListener { line in await server.handle(line: line) }
         do {
@@ -97,17 +108,25 @@ final class MCPService {
 
 /// `MCPInspecting` on top of the live inspector session.
 @MainActor
-private final class MCPSessionBridge: MCPInspecting {
+final class MCPSessionBridge: MCPInspecting {
     private weak var service: MCPService?
     private weak var session: InspectorSession?
 
-    init(service: MCPService, session: InspectorSession) {
+    private let local: Bool
+
+    init(service: MCPService, session: InspectorSession, local: Bool = false) {
+        self.local = local
         self.service = service
         self.session = session
     }
 
     var access: MCPAccess {
-        get async { service?.access ?? .off }
+        get async { local ? .full : (service?.access ?? .off) }
+    }
+
+    var temporaryWriteTarget: String? { get async { service?.temporaryWriteTarget } }
+    var showsPreferenceValues: Bool {
+        get async { local || service?.showsPreferenceValues == true }
     }
 
     func apps() async -> [MCPApp] {
@@ -218,6 +237,23 @@ private final class MCPSessionBridge: MCPInspecting {
     }
 
     func noteToolCall(_ name: String) async {
-        service?.note(name)
+        if !local { service?.note(name) }
+    }
+}
+
+extension InspectorSession {
+    /// Reuse tool logic for explicit local gestures. Only the socket uses agent access settings.
+    func runInspectorTool(_ name: String, _ args: [String: JSONValue] = [:]) async throws -> MCPToolResult {
+        guard let peer = state.activePeerID else { throw InspectorError.unavailable("Connect to an app first.") }
+        let tools = MCPToolbox(inspector: MCPSessionBridge(service: agentAccess, session: self, local: true),
+                               editHistory: editHistory, lab: lab)
+        var input = args
+        input["app"] = .string(peer)
+        guard let result = await tools.call(name, arguments: .object(input)) else {
+            throw InspectorError.unavailable("Unknown action: \(name)")
+        }
+        guard state.activePeerID == peer else { throw InspectorError.unavailable("The selected app changed.") }
+        if result.isError { throw InspectorError.unavailable(result.text) }
+        return result
     }
 }

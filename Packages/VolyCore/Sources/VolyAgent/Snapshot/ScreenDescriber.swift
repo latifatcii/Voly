@@ -21,6 +21,7 @@ struct ScreenDescriber {
     let registry: ObjectRegistry
     private var remaining = ScreenDescriber.maxViews
     private var count = 0
+    private var reachedAccessibilityLimit = false
 
     init(registry: ObjectRegistry) {
         self.registry = registry
@@ -33,13 +34,14 @@ struct ScreenDescriber {
         let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
 
         let roots: [UIView]
+        var selectedElement: AccessibilityElementDescription?
         var ancestors: [ViewAncestor]?
         if let rootID = request.rootID {
-            guard let view = registry.object(for: rootID) as? UIView else {
-                throw InspectorError.objectGone(rootID)
-            }
+            let target = try registry.target(for: rootID)
+            let view = target.view
+            selectedElement = target.element
             roots = [view]
-            ancestors = sequence(first: view.superview, next: { $0?.superview })
+            ancestors = sequence(first: target.element != nil ? view : view.superview, next: { $0?.superview })
                 .compactMap { $0 }
                 .reversed()
                 .map { ViewAncestor(
@@ -54,9 +56,22 @@ struct ScreenDescriber {
                 .sorted { $0.windowLevel.rawValue < $1.windowLevel.rawValue }
         }
 
-        var described = roots.compactMap { describe($0, depth: 0, request: request, insideScrollView: false) }
-        if request.rootID != nil, let view = roots.first, !described.isEmpty {
-            described[0].layout = Self.layoutDetails(of: view)
+        var described: [ViewDescription]
+        if let element = selectedElement, let id = element.id {
+            var node = ViewDescription(id: id, className: element.nodeName,
+                frame: element.frame, isHidden: false, alpha: 1, clipsToBounds: false)
+            node.accessibilityIdentifier = element.identifier
+            node.accessibilityLabel = element.label
+            node.text = element.label
+            node.value = element.value
+            node.state = element.traits + ["read-only accessibility element"]
+            described = [node]
+            count = 1
+        } else {
+            described = roots.compactMap { describe($0, depth: 0, request: request, insideScrollView: false) }
+            if request.rootID != nil, let view = roots.first, !described.isEmpty {
+                described[0].layout = Self.layoutDetails(of: view)
+            }
         }
         let traits = scene?.traitCollection ?? UITraitCollection.current
         let bounds = scene?.coordinateSpace.bounds ?? .zero
@@ -74,7 +89,7 @@ struct ScreenDescriber {
             roots: described,
             ancestors: ancestors,
             viewCount: count,
-            isTruncated: remaining <= 0
+            isTruncated: remaining <= 0 || reachedAccessibilityLimit
         )
     }
 
@@ -99,8 +114,19 @@ struct ScreenDescriber {
             alpha: Double(view.alpha),
             clipsToBounds: view.clipsToBounds
         )
+        // Convert both ends in the presentation tree so an animating ancestor
+        // (for example a moving sheet) is included in the child's position.
+        if let window = view.window, let rendered = view.layer.presentation(),
+           let destination = window.layer.presentation() {
+            let actual = rendered.convert(rendered.bounds, to: destination)
+            if actual != frame, !actual.isNull, !actual.isInfinite,
+               [actual.minX, actual.minY, actual.width, actual.height].allSatisfy({ $0.isFinite }) {
+                node.presentationFrame = CGRectCodable(actual)
+            }
+        }
         node.accessibilityIdentifier = view.accessibilityIdentifier.flatMap { $0.isEmpty ? nil : $0 }
         node.viewController = Self.owningController(of: view)
+        if view is UIWindow { node.layout = Self.layoutDetails(of: view) }
         node.backgroundColor = Self.hex(view.backgroundColor, in: view)
         if view.layer.cornerRadius > 0 { node.cornerRadius = Double(view.layer.cornerRadius) }
         if view.layer.borderWidth > 0 {
@@ -141,9 +167,12 @@ struct ScreenDescriber {
             }
         }
 
-        if request.includeAccessibility, !isLeafControl, visible,
+        if request.includeAccessibility, !isLeafControl, visible, !node.state.contains("secure"),
            node.children.isEmpty || Self.drawsItsOwnContent(view) {
             node.accessibilityElements = accessibilityElements(of: view)
+            if node.accessibilityElements?.count == Self.maxAccessibilityElements {
+                reachedAccessibilityLimit = true
+            }
         }
         return node
     }
@@ -151,6 +180,16 @@ struct ScreenDescriber {
     /// Text, fonts, colors and control state for the UIKit classes that
     /// carry them.
     private func describeContent(of view: UIView, into node: inout ViewDescription) {
+        // A secure editor may expose its contents through a label, a custom
+        // accessibility implementation or an internal descendant.
+        guard !RuntimeScanner.isSecure(view) else {
+            if let field = view as? UITextField, field.isSecureTextEntry,
+               let count = field.text?.count, count > 0 {
+                node.text = "(secure text, \(count) characters)"
+            }
+            node.state.append("secure")
+            return
+        }
         if let label = view.accessibilityLabel, !label.isEmpty { node.accessibilityLabel = label }
 
         switch view {
@@ -183,13 +222,7 @@ struct ScreenDescriber {
                 node.flags.append(.truncated)
             }
         case let field as UITextField:
-            // What is typed into a password field stays in the app.
-            if field.isSecureTextEntry {
-                node.text = field.text.flatMap { $0.isEmpty ? nil : "(secure text, \($0.count) characters)" }
-                node.state.append("secure")
-            } else {
-                node.text = field.text
-            }
+            node.text = field.text
             node.placeholder = field.placeholder
             node.font = Self.describe(field.font)
             node.textColor = Self.hex(field.textColor, in: view)
@@ -275,7 +308,7 @@ struct ScreenDescriber {
 
     /// Views that render their content themselves instead of through UIKit
     /// subviews: SwiftUI hosting views, and anything with a custom draw.
-    private static func drawsItsOwnContent(_ view: UIView) -> Bool {
+    static func drawsItsOwnContent(_ view: UIView) -> Bool {
         String(describing: type(of: view)).contains("HostingView")
     }
 
@@ -406,10 +439,13 @@ struct ScreenDescriber {
 
     /// For a view with no UIKit subviews, what assistive technology would
     /// read inside it. This is how SwiftUI content becomes visible here.
-    private func accessibilityElements(of view: UIView) -> [AccessibilityElementDescription]? {
-        guard let window = view.window else { return nil }
+    func accessibilityElements(of view: UIView) -> [AccessibilityElementDescription]? {
+        guard let window = view.window, !RuntimeScanner.isSecure(view) else { return nil }
         var result: [AccessibilityElementDescription] = []
         collect(from: view, root: view, window: window, depth: 0, into: &result)
+        if registry.includesSwiftUI && Self.drawsItsOwnContent(view) {
+            result = registry.bind(result, to: view)
+        }
         return result.isEmpty ? nil : result
     }
 
@@ -432,6 +468,9 @@ struct ScreenDescriber {
             if let subview = element as? UIView, subview !== root, subview.isDescendant(of: root) { continue }
             if element.isAccessibilityElement {
                 let frame = window.screen.coordinateSpace.convert(element.accessibilityFrame, to: window)
+                guard !frame.isNull, !frame.isInfinite,
+                      [frame.minX, frame.minY, frame.width, frame.height].allSatisfy({ $0.isFinite }),
+                      (element as? UITextInputTraits)?.isSecureTextEntry != true else { continue }
                 let identifier = (element as? UIAccessibilityIdentification)?.accessibilityIdentifier
                 result.append(AccessibilityElementDescription(
                     label: element.accessibilityLabel,

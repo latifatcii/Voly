@@ -20,10 +20,18 @@ enum ScreenshotRenderer {
         case .application:
             rendered = try renderApplication()
         case .view(let id):
-            guard let view = registry.object(for: id) as? UIView else {
-                throw InspectorError.objectGone(id)
+            let target = try registry.target(for: id)
+            if let element = target.element, let window = target.view.window {
+                // SwiftUI draws multiple accessible elements in one view. Clip
+                // the hosting window so only the selected rectangle is sent.
+                let crop = window.bounds.intersection(element.frame.cg)
+                guard !crop.isEmpty else {
+                    throw InspectorError.unavailable("The element is outside its window.")
+                }
+                rendered = try render(view: window, crop: crop)
+            } else {
+                rendered = try render(view: target.view)
             }
-            rendered = try render(view: view)
         }
         let image = rendered.image
         guard let cgImage = image.cgImage else {
@@ -84,8 +92,8 @@ enum ScreenshotRenderer {
         return Rendered(image: image, orientation: orientation(of: scene))
     }
 
-    private static func render(view: UIView) throws -> Rendered {
-        let bounds = view.bounds
+    private static func render(view: UIView, crop: CGRect? = nil) throws -> Rendered {
+        let bounds = crop ?? view.bounds
         guard bounds.width >= 1, bounds.height >= 1 else {
             throw InspectorError.unavailable("The selected view has no size to capture.")
         }
@@ -97,7 +105,7 @@ enum ScreenshotRenderer {
         let image = renderer.image { context in
             // drawHierarchy matches what's on screen (effects, materials) but
             // needs the view in a window; layer rendering is the fallback.
-            if view.window == nil || !view.drawHierarchy(in: bounds, afterScreenUpdates: false) {
+            if view.window == nil || !view.drawHierarchy(in: view.bounds, afterScreenUpdates: false) {
                 view.layer.render(in: context.cgContext)
             }
         }

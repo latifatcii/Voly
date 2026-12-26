@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The inspector's tabs as a row of icons. Names live in tooltips, which
-/// keeps six tabs comfortable at the panel's narrowest width.
+/// keeps the tabs comfortable at the panel's narrowest width.
 struct TopTabBar: View {
     @Bindable var pane: InspectorPane
     let hasSelection: Bool

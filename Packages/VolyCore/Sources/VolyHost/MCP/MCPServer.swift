@@ -28,7 +28,7 @@ public struct MCPTool: Sendable, Equatable {
             "annotations": [
                 "title": .string(title),
                 "readOnlyHint": .bool(!changesApp),
-                "destructiveHint": false,
+                "destructiveHint": .bool(changesApp),
                 "openWorldHint": false,
             ],
         ]
@@ -43,6 +43,7 @@ public struct MCPToolResult: Sendable, Equatable {
 
     public var content: [Content]
     public var isError: Bool
+    public var structuredContent: JSONValue?
 
     public init(content: [Content], isError: Bool = false) {
         self.content = content
@@ -51,6 +52,12 @@ public struct MCPToolResult: Sendable, Equatable {
 
     public static func text(_ text: String) -> MCPToolResult {
         MCPToolResult(content: [.text(text)])
+    }
+
+    public static func report(_ text: String, data: JSONValue) -> MCPToolResult {
+        var result = MCPToolResult.text(text)
+        result.structuredContent = data.objectValue != nil ? data : ["items": data]
+        return result
     }
 
     public static func error(_ message: String) -> MCPToolResult {
@@ -74,7 +81,9 @@ public struct MCPToolResult: Sendable, Equatable {
                 return ["type": "image", "data": .string(base64), "mimeType": .string(mimeType)]
             }
         }
-        return ["content": .array(parts), "isError": .bool(isError)]
+        var fields: [String: JSONValue] = ["content": .array(parts), "isError": .bool(isError)]
+        fields["structuredContent"] = structuredContent
+        return .object(fields)
     }
 
     /// Reads a result back from its wire form. Parts of a kind this server
@@ -92,6 +101,7 @@ public struct MCPToolResult: Sendable, Equatable {
                 return nil
             }
         }
+        structuredContent = json["structuredContent"]
         isError = json["isError"]?.boolValue ?? false
     }
 }

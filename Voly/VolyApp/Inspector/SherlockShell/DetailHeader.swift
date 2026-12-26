@@ -197,6 +197,7 @@ struct SelectionContextStrip: View {
         }
         if let module = location.moduleName { parts.append("in \(module)") }
         switch (location.method, location.lineOrigin) {
+        case (_, .identifier): parts.append("matched identifier")
         case (.debugInfo, .declaration): parts.append("declaration")
         case (.debugInfo, .method(let name)): parts.append(name)
         case (.debugInfo, .fileOnly): parts.append("file only")

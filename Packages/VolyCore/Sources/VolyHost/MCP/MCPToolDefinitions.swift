@@ -13,9 +13,15 @@ extension MCPToolbox {
 
         View ids (#13) belong to one running app and stay valid while that view lives; after navigation or \
         a relaunch, call get_screen again. Frames are in window points, origin top-left. SwiftUI content \
-        shows up as accessibility elements (lines starting with ~) under its hosting view, without font or \
+        shows up as accessibility elements (lines starting with ~) under its hosting view, with read-only #ids when available, without font or \
         color. set_property, set_constraint, navigate and set_language change the running app only — use \
         them to try a fix live, then make the real change in source.
+
+        Start with audit_screen for likely problems. Use explain_layout, diagnose_tap, wait_for_view, \
+        record_layout, smart_screenshot, test_localizations and snapshot_screen + diff_screen to investigate. \
+        Undo or redo a live change with undo_changes / redo_changes. Use prepare_source_change to review it. \
+        apply_source_change always requires approval in Voly. Save a check via make_check and verify_fix. \
+        Pass app=<handle> from list_apps when several processes have the same bundle or name.
 
         Android apps (debug builds in an emulator, or on a device adb can reach) work through the same \
         tools; list_apps marks them android=. What differs: frames are in dp from the display's top-left \
@@ -147,7 +153,7 @@ extension MCPToolbox {
         MCPTool(
             name: "get_user_defaults",
             title: "Read user defaults",
-            description: "The app's UserDefaults keys and values. For an Android app: its SharedPreferences, every file unless suite names one.",
+            description: "The app's UserDefaults keys. Values require Allow Preference Values in Voly. For an Android app: its SharedPreferences, every file unless suite names one.",
             inputSchema: schema([
                 ("contains", string("Only keys containing this text (case-insensitive).")),
                 ("suite", string("A suite name; default is the app's standard defaults.")),
@@ -259,16 +265,16 @@ extension MCPToolbox {
             ], required: ["bundle_id"]),
             changesApp: true
         ),
-    ]
+    ] + auditTools + historyTools + interactionTools + labTools
 
     // MARK: - Schema helpers
 
-    private static let app: (String, JSONValue) = (
+    static let app: (String, JSONValue) = (
         "app",
-        string("Bundle identifier, name or pid of the app, when several are inspectable. Default: the app shown in Voly.")
+        string("Process handle from list_apps, or a unique bundle identifier, name or pid. Default: the app shown in Voly.")
     )
 
-    private static func schema(_ properties: [(String, JSONValue)], required: [String] = []) -> JSONValue {
+    static func schema(_ properties: [(String, JSONValue)], required: [String] = []) -> JSONValue {
         var schema: [String: JSONValue] = [
             "type": "object",
             "properties": .object(Dictionary(properties, uniquingKeysWith: { _, last in last })),
@@ -277,21 +283,21 @@ extension MCPToolbox {
         return .object(schema)
     }
 
-    private static func string(_ description: String, options: [String]? = nil) -> JSONValue {
+    static func string(_ description: String, options: [String]? = nil) -> JSONValue {
         var property: [String: JSONValue] = ["type": "string", "description": .string(description)]
         if let options { property["enum"] = .array(options.map(JSONValue.string)) }
         return .object(property)
     }
 
-    private static func integer(_ description: String) -> JSONValue {
+    static func integer(_ description: String) -> JSONValue {
         ["type": "integer", "description": .string(description)]
     }
 
-    private static func number(_ description: String) -> JSONValue {
+    static func number(_ description: String) -> JSONValue {
         ["type": "number", "description": .string(description)]
     }
 
-    private static func boolean(_ description: String) -> JSONValue {
+    static func boolean(_ description: String) -> JSONValue {
         ["type": "boolean", "description": .string(description)]
     }
 }

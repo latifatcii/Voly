@@ -177,8 +177,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         change.target = access.isEnabled ? self : nil
         change.state = access.isEnabled && access.allowsChanges ? .on : .off
         change.isEnabled = access.isEnabled
-        change.toolTip = "Also let agents change the running app: view properties, constraints, navigation, language, user defaults, relaunching. Nothing is written to your source."
+        change.toolTip = "Also let agents change the running app: view properties, constraints, navigation, language, user defaults, relaunching. Source changes also need confirmation in Voly."
         agentsMenu.addItem(change)
+        let temporary = NSMenuItem(title: "Allow Edits for Current Process Only",
+                                   action: #selector(temporaryChanges(_:)), keyEquivalent: "")
+        temporary.state = access.temporaryWriteTarget == nil ? .off : .on
+        temporary.isEnabled = access.isEnabled && !access.allowsChanges && (access.activeTarget != nil || temporary.state == .on)
+        temporary.target = temporary.isEnabled ? self : nil
+        agentsMenu.addItem(temporary)
+        let values = NSMenuItem(title: "Allow Preference Values", action: #selector(preferenceValues(_:)), keyEquivalent: "")
+        values.state = access.showsPreferenceValues ? .on : .off
+        values.isEnabled = access.isEnabled
+        values.target = access.isEnabled ? self : nil
+        agentsMenu.addItem(values)
 
         agentsMenu.addItem(.separator())
         for (title, text) in [
@@ -213,6 +224,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func agentInspectSelected(_ sender: NSMenuItem) {
         agentAccess?.isEnabled = sender.state != .on
+    }
+
+    @objc private func temporaryChanges(_ sender: NSMenuItem) {
+        guard let access = agentAccess else { return }
+        access.temporaryWriteTarget = sender.state == .on ? nil : access.activeTarget
+    }
+
+    @objc private func preferenceValues(_ sender: NSMenuItem) {
+        agentAccess?.showsPreferenceValues = sender.state != .on
     }
 
     @objc private func agentChangesSelected(_ sender: NSMenuItem) {

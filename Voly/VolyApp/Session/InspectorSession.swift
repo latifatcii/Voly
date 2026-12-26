@@ -37,6 +37,8 @@ final class InspectorSession {
     let screenshots = VolyScreenshotManager()
     /// AI agents' way in (MCP). Started by the app delegate.
     let agentAccess = MCPService()
+    let editHistory = LiveEditHistory()
+    let lab = InspectionLab()
     var lastError: String?
     var lastMeasurementSummary: MeasurementSummary?
 
@@ -140,6 +142,7 @@ final class InspectorSession {
         if clients.count >= Self.maxPooledConnections,
            let evicted = clients.keys.first(where: { $0 != state.activePeerID }) {
             await clients.removeValue(forKey: evicted)?.disconnect()
+            await forgetEdits(evicted)
         }
         clients[peerID] = client
         state.connectedPeerIDs = Set(clients.keys)
@@ -185,7 +188,10 @@ final class InspectorSession {
         state.pickModeActive = picking
         measurement.reset()
         lastMeasurementSummary = nil
-        state.agent = await client.agent
+        let agent = await client.agent
+        guard self.client === client else { return }
+        if agentAccess.temporaryWriteTarget != peerID { agentAccess.temporaryWriteTarget = nil }
+        state.agent = agent
         state.activePeerID = peerID
         state.connectedPeerIDs = Set(clients.keys)
         state.connectionStatus = .connected
@@ -199,6 +205,7 @@ final class InspectorSession {
     /// in the pool, and it stays pickable if pick mode is on.
     private func leaveActiveAgent() async {
         guard let client else { return }
+        agentAccess.temporaryWriteTarget = nil
         self.client = nil
         state.activePeerID = nil
         _ = try? await client.send(.clearMeasure)
@@ -220,9 +227,14 @@ final class InspectorSession {
         await connect(to: peer)
     }
 
+    private func forgetEdits(_ peer: String) async {
+        if agentAccess.temporaryWriteTarget == peer { agentAccess.temporaryWriteTarget = nil }
+        await editHistory.remove(peer: peer)
+    }
+
     func disconnect() async {
         hoverMonitor.stop()
-        for pooled in clients.values { await pooled.disconnect() }
+        for (id, pooled) in clients { await pooled.disconnect(); await forgetEdits(id) }
         clients.removeAll()
         client = nil
         state.connectionStatus = .disconnected
@@ -288,7 +300,15 @@ final class InspectorSession {
         }
     }
 
+    @ObservationIgnored private var selectionRevision = 0
+    @ObservationIgnored private var propertyRevision = 0
+    @ObservationIgnored private var constraintRevision = 0
+    @ObservationIgnored private var editRefresh: Task<Void, Never>?
+
     func select(_ id: ObjectID) async {
+        guard let client else { return }
+        selectionRevision &+= 1
+        let revision = selectionRevision
         log.notice("select(\(id)) called")
         // Make sure the hierarchy cache contains the target BEFORE we set
         // selectedViewID. Otherwise expansion/scroll run against a stale tree,
@@ -302,63 +322,89 @@ final class InspectorSession {
         // Expand the ancestor chain first so the row is guaranteed to exist in
         // the rendered list by the time we set selectedViewID; the onChange
         // handler in HierarchyBrowser can then just scroll.
+        guard self.client === client, selectionRevision == revision else { return }
         state.expandAncestors(of: id)
         log.info("select: expandedNodeIDs=\(self.state.expandedNodeIDs)")
-        if state.selectedViewID != id { state.sourceLookup = .idle }
+        if state.selectedViewID != id {
+            state.sourceLookup = .idle
+            state.propertyBag = nil
+            state.constraints = []
+        }
         state.selectedViewID = id
         // Mirror the selection onto the device overlay so the user sees the
         // same view highlighted in the simulator. Fire-and-forget — the
         // highlight is cosmetic and shouldn't block selection.
-        _ = try? await client?.send(.highlight(objectID: id))
+        _ = try? await client.send(.highlight(objectID: id))
+        guard self.client === client, selectionRevision == revision else { return }
         await loadProperties(for: id)
+        guard self.client === client, selectionRevision == revision else { return }
         await loadConstraints(for: id)
     }
 
     func loadProperties(for id: ObjectID) async {
-        guard let client else { return }
+        guard let client, state.selectedViewID == id else { return }
+        propertyRevision &+= 1
+        let revision = propertyRevision
         do {
             let response = try await client.send(.getProperties(objectID: id))
-            if case .properties(let bag) = response, client === self.client {
+            if case .properties(let bag) = response, bag.objectID == id, client === self.client,
+               state.selectedViewID == id, revision == propertyRevision {
                 state.propertyBag = bag
             }
         } catch {
+            guard client === self.client, state.selectedViewID == id, revision == propertyRevision else { return }
             lastError = error.localizedDescription
         }
     }
 
     func loadConstraints(for id: ObjectID) async {
-        guard let client else { return }
+        guard let client, state.selectedViewID == id else { return }
+        constraintRevision &+= 1
+        let revision = constraintRevision
         do {
             let response = try await client.send(.getConstraints(objectID: id))
-            if case .constraints(let list) = response, client === self.client {
+            if case .constraints(let list) = response, client === self.client,
+               state.selectedViewID == id, revision == constraintRevision {
                 state.constraints = list
             }
         } catch {
+            guard client === self.client, state.selectedViewID == id, revision == constraintRevision else { return }
             lastError = error.localizedDescription
         }
     }
 
     func setProperty(_ request: SetPropertyRequest) async {
-        guard let client else { return }
-        do {
-            let response = try await client.send(.setProperty(request))
-            if case .subtree(let node) = response {
-                state.merge(subtree: node)
-                state.propertyBag.map { _ in }
-                await loadProperties(for: request.objectID)
-            }
-        } catch {
-            lastError = error.localizedDescription
-        }
+        await applyEdit(.setProperty(request), view: request.objectID)
     }
 
     func setConstraint(_ request: SetConstraintRequest) async {
-        guard let client else { return }
+        await applyEdit(.setConstraint(request), view: request.anchorObjectID)
+    }
+
+    private func applyEdit(_ command: Command, view: ObjectID) async {
+        guard let client, let peer = state.activePeerID, state.selectedViewID == view else { return }
         do {
-            _ = try await client.send(.setConstraint(request))
-            await loadConstraints(for: request.anchorObjectID)
+            _ = try await editHistory.apply(command, peer: peer, android: isActiveAgentAndroid, origin: "Inspector") {
+                try await client.send($0)
+            }
+            guard client === self.client else { return }
+            // A returned one-level subtree would drop deeper descendants, and
+            // an edited constraint may also move siblings. Refresh the whole
+            // hierarchy once a burst of edits has settled.
+            editRefresh?.cancel()
+            editRefresh = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+                guard let self, self.client === client else { return }
+                await self.refreshHierarchy()
+            }
+            if case .setProperty = command {
+                await loadProperties(for: view)
+            } else {
+                await loadConstraints(for: view)
+            }
         } catch {
-            lastError = error.localizedDescription
+            guard client === self.client else { return }
+            state.actionStatus = ActionStatus(message: (error as? InspectorError)?.humanDescription ?? error.localizedDescription, isError: true)
         }
     }
 
@@ -441,31 +487,52 @@ final class InspectorSession {
     }
 
     func clearSelection() async {
+        selectionRevision &+= 1
         state.selectedViewID = nil
         state.sourceLookup = .idle
         _ = try? await client?.send(.clearSelection)
     }
 
+    private var defaultsRequest = 0
+
     func listUserDefaults(suite: String? = nil) async {
         guard let client else { return }
+        defaultsRequest += 1
+        let request = defaultsRequest
         do {
             let response = try await client.send(.userDefaultsList(suite: suite))
-            if case .userDefaults(let items) = response {
-                state.userDefaults = items
-            }
+            guard self.client === client, request == defaultsRequest else { return }
+            guard case .userDefaults(let items) = response else { throw InspectorError.unavailable("Could not read preferences.") }
+            state.userDefaults = items
+            state.actionStatus = nil
         } catch {
-            lastError = error.localizedDescription
+            guard self.client === client, request == defaultsRequest else { return }
+            state.actionStatus = ActionStatus(message: (error as? InspectorError)?.humanDescription ?? error.localizedDescription, isError: true)
         }
     }
 
-    func setUserDefault(_ request: UserDefaultsSetRequest) async {
-        _ = try? await client?.send(.userDefaultsSet(request))
-        await listUserDefaults(suite: request.suite)
+    @discardableResult
+    func setUserDefault(_ request: UserDefaultsSetRequest) async -> Bool {
+        await changeDefault(.userDefaultsSet(request), suite: request.suite)
     }
 
-    func deleteUserDefault(suite: String?, key: String) async {
-        _ = try? await client?.send(.userDefaultsDelete(suite: suite, key: key))
-        await listUserDefaults(suite: suite)
+    @discardableResult
+    func deleteUserDefault(suite: String?, key: String) async -> Bool {
+        await changeDefault(.userDefaultsDelete(suite: suite, key: key), suite: suite)
+    }
+
+    private func changeDefault(_ command: Command, suite: String?) async -> Bool {
+        guard let client else { return false }
+        do {
+            guard case .ack = try await client.send(command) else { throw InspectorError.unavailable("Preference change was not confirmed.") }
+            guard self.client === client else { return false }
+            await listUserDefaults(suite: suite)
+            return self.client === client
+        } catch {
+            guard self.client === client else { return false }
+            state.actionStatus = ActionStatus(message: (error as? InspectorError)?.humanDescription ?? error.localizedDescription, isError: true)
+            return false
+        }
     }
 
     func openURL(_ url: URL) async -> (Bool, String?) {
@@ -582,7 +649,13 @@ final class InspectorSession {
 
     /// `language == nil` restores the app's own language behaviour.
     func setLocalization(language: String?, layoutDirection: LayoutDirectionMode) async {
-        guard let client else { return }
+        guard let client, let peer = state.activePeerID else { return }
+        guard await lab.reserve(peer) else {
+            state.actionStatus = ActionStatus(message: "A language check is already running.", isError: true)
+            return
+        }
+        defer { Task { await lab.release(peer) } }
+        guard self.client === client else { return }
         let request = LocalizationOverrideRequest(
             language: language, layoutDirectionMode: layoutDirection, refreshUI: true
         )
@@ -666,7 +739,11 @@ final class InspectorSession {
         do {
             let response = try await client.send(.resolveSource(objectID: id))
             guard case .sourceInfo(let info) = response else { throw WebSocketClient.ClientError.unexpectedResponse }
-            let lookup = await sourceNavigator.resolve(info)
+            let identifier = state.findNode(id: id)?.accessibilityIdentifier
+            let original = await sourceNavigator.resolve(info)
+            let lookup = await Task.detached {
+                LiveSourcePatch.refine(original, identifier: identifier)
+            }.value
             guard state.selectedViewID == id, client === self.client else { return }
             state.sourceLookup = .resolved(id, lookup)
             log.notice("source lookup for \(info.className, privacy: .public): \(lookup.locations.count) location(s)")
@@ -823,7 +900,10 @@ final class InspectorSession {
             // The stream ends when the connection closes (app terminated,
             // relaunched, or simulator shut down).
             guard let self else { return }
-            if self.clients[peerID] === client { self.clients[peerID] = nil }
+            if self.clients[peerID] === client {
+                self.clients[peerID] = nil
+                await self.forgetEdits(peerID)
+            }
             self.state.connectedPeerIDs = Set(self.clients.keys)
             guard client === self.client else { return }
             self.hoverMonitor.stop()

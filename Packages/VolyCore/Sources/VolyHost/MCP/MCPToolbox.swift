@@ -10,12 +10,14 @@ public struct MCPToolbox: MCPToolProviding {
     public typealias SourceResolver = @Sendable (SourceInfo) async -> SourceLookup
     public typealias SimulatorCapture = @Sendable (_ udid: String) async throws -> Data
 
-    private let inspector: MCPInspecting
-    private let resolveSource: SourceResolver
+    let inspector: MCPInspecting
+    let resolveSource: SourceResolver
     private let captureSimulator: SimulatorCapture
     private let formatter: ScreenDescriptionFormatter
     /// How long an app gets to answer one command.
     private let commandTimeout: Duration
+    let editHistory: LiveEditHistory
+    let lab: InspectionLab
     /// Which apps can describe their screen, as far as it has been found out.
     private let screenSupport = ScreenSupport()
 
@@ -24,9 +26,13 @@ public struct MCPToolbox: MCPToolProviding {
         formatter: ScreenDescriptionFormatter = ScreenDescriptionFormatter(),
         commandTimeout: Duration = .seconds(15),
         resolveSource: SourceResolver? = nil,
-        captureSimulator: SimulatorCapture? = nil
+        captureSimulator: SimulatorCapture? = nil,
+        editHistory: LiveEditHistory = LiveEditHistory(),
+        lab: InspectionLab = InspectionLab()
     ) {
         self.inspector = inspector
+        self.editHistory = editHistory
+        self.lab = lab
         self.formatter = formatter
         self.commandTimeout = commandTimeout
         self.resolveSource = resolveSource ?? { await VolySourceNavigator().resolve($0) }
@@ -37,6 +43,7 @@ public struct MCPToolbox: MCPToolProviding {
 
     public func call(_ name: String, arguments: JSONValue) async -> MCPToolResult? {
         guard let tool = Self.definitions.first(where: { $0.name == name }) else { return nil }
+        var input = arguments
         switch await inspector.access {
         case .off:
             return .error("""
@@ -44,6 +51,13 @@ public struct MCPToolbox: MCPToolProviding {
                 icon → AI Agents → Allow Agents to Inspect Apps.
                 """)
         case .readOnly where tool.changesApp:
+            if name != "relaunch_app", name != "apply_source_change", let allowed = await inspector.temporaryWriteTarget,
+               let target = try? await targetApp(Arguments(arguments)), target.id == allowed,
+               var fields = arguments.objectValue {
+                fields["app"] = .string(allowed)
+                input = .object(fields)
+                break
+            }
             return .error("""
                 Voly is set to read-only for AI agents, and \(name) changes the running app. The user can \
                 allow it from the Voly menu bar icon → AI Agents → Allow Agents to Change the App.
@@ -53,7 +67,7 @@ public struct MCPToolbox: MCPToolProviding {
         }
         await inspector.noteToolCall(name)
         do {
-            return try await run(name, Arguments(arguments))
+            return try await run(name, Arguments(input))
         } catch {
             return .error(Self.message(error))
         }
@@ -79,6 +93,10 @@ public struct MCPToolbox: MCPToolProviding {
         case "open_url": return try await openURL(arguments)
         case "set_user_default": return try await setUserDefault(arguments)
         case "relaunch_app": return try await relaunchApp(arguments)
+        case _ where Self.labTools.contains(where: { $0.name == name }): return try await runLabTool(name, arguments)
+        case _ where Self.historyTools.contains(where: { $0.name == name }): return try await runHistoryTool(name, arguments)
+        case _ where Self.interactionTools.contains(where: { $0.name == name }): return try await runInteractionTool(name, arguments)
+        case _ where Self.auditTools.contains(where: { $0.name == name }): return try await runAuditTool(name, arguments)
         default: throw ToolError("Unknown tool: \(name)")
         }
     }
@@ -128,11 +146,10 @@ public struct MCPToolbox: MCPToolProviding {
             let outdated = await appsWithOutdatedAgent(among: overview.apps)
             lines.append("Inspectable apps:")
             for app in overview.apps {
-                lines.append("- " + Self.describe(app)
-                    + (outdated.contains(app.id) ? "  [older Voly agent: relaunch to read its screen]" : ""))
+                lines.append("- " + Self.describe(app, outdated: outdated.contains(app.id)))
             }
             if overview.apps.count > 1 {
-                lines.append("Pass app=<bundle id> to a tool to pick one; without it the app shown in Voly is used.")
+                lines.append("Pass app=<handle> to target one process. Without it the app shown in Voly is used.")
             }
             if !outdated.isEmpty {
                 lines.append("""
@@ -147,7 +164,7 @@ public struct MCPToolbox: MCPToolProviding {
         return .text(lines.joined(separator: "\n"))
     }
 
-    private static func describe(_ app: MCPApp) -> String {
+    private static func describe(_ app: MCPApp, outdated: Bool = false) -> String {
         var parts = [app.name]
         if let bundle = app.bundleIdentifier { parts.append("bundle=\(bundle)") }
         if let pid = app.pid { parts.append("pid=\(pid)") }
@@ -155,12 +172,14 @@ public struct MCPToolbox: MCPToolProviding {
             parts.append(app.platform == .android ? "android=\(simulator)" : "simulator=\(simulator)")
         }
         if app.isShownInVoly { parts.append("[shown in Voly]") }
+        if outdated { parts.append("[older Voly agent: relaunch to read its screen]") }
+        parts.append("handle=\(app.id)")
         return parts.joined(separator: "  ")
     }
 
     /// The app a tool call is about: the one named by `app`, else the one
     /// Voly is showing, else the only one there is.
-    private func targetApp(_ arguments: Arguments) async throws -> MCPApp {
+    func targetApp(_ arguments: Arguments) async throws -> MCPApp {
         var apps = await inspector.apps()
         if apps.isEmpty { apps = await inspector.overview().apps }
         guard !apps.isEmpty else {
@@ -169,7 +188,10 @@ public struct MCPToolbox: MCPToolProviding {
                 Voly is running are picked up automatically), then try again. list_apps shows what Voly sees.
                 """)
         }
-        if let wanted = arguments.string("app") {
+        if arguments.raw["app"] != nil {
+            guard let wanted = arguments.string("app"), !wanted.isEmpty else {
+                throw ToolError("app must be a handle from list_apps, bundle identifier, name or pid.")
+            }
             let needle = wanted.lowercased()
             let matches = apps.filter {
                 $0.bundleIdentifier?.lowercased() == needle || $0.name.lowercased() == needle
@@ -177,19 +199,23 @@ public struct MCPToolbox: MCPToolProviding {
             }
             if matches.isEmpty {
                 throw ToolError("No inspectable app matches \"\(wanted)\". Running: "
-                    + apps.map(Self.describe).joined(separator: "; "))
+                    + apps.map { Self.describe($0) }.joined(separator: "; "))
             }
-            return matches.first(where: \.isShownInVoly) ?? matches[0]
+            guard matches.count == 1 else {
+                throw ToolError("Several apps match \"\(wanted)\". Pass app=<handle> to choose one: "
+                    + matches.map { Self.describe($0) }.joined(separator: "; "))
+            }
+            return matches[0]
         }
         if let shown = apps.first(where: \.isShownInVoly) { return shown }
         if apps.count == 1 { return apps[0] }
-        throw ToolError("Several apps are inspectable — say which with app=<bundle id>: "
-            + apps.map(Self.describe).joined(separator: "; "))
+        throw ToolError("Several apps are inspectable — say which with app=<handle>: "
+            + apps.map { Self.describe($0) }.joined(separator: "; "))
     }
 
     /// One command, with a bound on how long the app may take: an app
     /// stopped at a breakpoint never answers.
-    private func send(_ command: Command, to app: MCPApp, timeout: Duration? = nil) async throws -> Response {
+    func send(_ command: Command, to app: MCPApp, timeout: Duration? = nil) async throws -> Response {
         let inspector = self.inspector
         let timeout = timeout ?? commandTimeout
         return try await withCheckedThrowingContinuation { continuation in
@@ -265,7 +291,7 @@ public struct MCPToolbox: MCPToolProviding {
         """
     }
 
-    private func describeScreen(_ request: ScreenDescriptionRequest, in app: MCPApp) async throws -> ScreenDescription {
+    func describeScreen(_ request: ScreenDescriptionRequest, in app: MCPApp) async throws -> ScreenDescription {
         // Known already: say so without bothering the app again.
         if screenSupport[app.id] == false { throw ToolError(Self.outdatedAgentMessage(app)) }
         let response: Response
@@ -325,7 +351,7 @@ public struct MCPToolbox: MCPToolProviding {
         return .text(text)
     }
 
-    private func viewReport(_ id: ObjectID, in app: MCPApp, includeSource: Bool) async throws -> String {
+    func viewReport(_ id: ObjectID, in app: MCPApp, includeSource: Bool) async throws -> String {
         let screen = try await describeScreen(ScreenDescriptionRequest(rootID: id, maxDepth: 1), in: app)
         guard let node = screen.roots.first else { throw InspectorError.objectGone(id) }
 
@@ -371,12 +397,12 @@ public struct MCPToolbox: MCPToolProviding {
         }
 
         if includeSource {
-            sections.append(await sourceReport(id, in: app))
+            sections.append(await sourceReport(id, identifier: node.accessibilityIdentifier, in: app))
         }
         return sections.joined(separator: "\n\n")
     }
 
-    private static func describe(_ layout: LayoutDetails) -> String {
+    static func describe(_ layout: LayoutDetails) -> String {
         // An agent that describes layout in its platform's own terms.
         if let summary = layout.summary, !summary.isEmpty { return "Layout: " + summary }
         let number = ScreenDescriptionFormatter.number
@@ -475,12 +501,12 @@ public struct MCPToolbox: MCPToolProviding {
         }
     }
 
-    private func sourceReport(_ id: ObjectID, in app: MCPApp) async -> String {
+    private func sourceReport(_ id: ObjectID, identifier: String?, in app: MCPApp) async -> String {
         do {
             guard case .sourceInfo(let info) = try await send(.resolveSource(objectID: id), to: app) else {
                 throw ToolError("unexpected answer")
             }
-            let lookup = await resolveSource(info)
+            let lookup = LiveSourcePatch.refine(await resolveSource(info), identifier: identifier)
             guard !lookup.locations.isEmpty else {
                 return "Source: not found" + (lookup.note.map { " — \($0)" } ?? ".")
             }
@@ -768,13 +794,15 @@ public struct MCPToolbox: MCPToolProviding {
         var lines = ["\(items.count) of \(total) keys" + (items.count > limit ? ", first \(limit)" : "") + ":"]
         // Android lists every SharedPreferences file when no suite is named;
         // say which file a key is in then.
+        let showValues = await inspector.showsPreferenceValues
+        if !showValues { lines.append("Values hidden. Enable Allow Preference Values in Voly → AI Agents.") }
         let severalSuites = Set(items.map(\.suite)).count > 1
         if severalSuites {
             lines[0] = "\(items.count) of \(total) keys, as file/key (pass suite=<file> to read or write one file)"
                 + (items.count > limit ? ", first \(limit)" : "") + ":"
         }
         lines += items.sorted { ($0.suite, $0.key) < ($1.suite, $1.key) }.prefix(limit).map {
-            "\(severalSuites ? $0.suite + "/" : "")\($0.key) (\($0.type.rawValue)) = \(Self.describe($0.value))"
+            "\(severalSuites ? $0.suite + "/" : "")\($0.key) (\($0.type.rawValue)) = \(showValues ? Self.describe($0.value) : "•••")"
         }
         return .text(lines.joined(separator: "\n"))
     }
@@ -795,6 +823,9 @@ public struct MCPToolbox: MCPToolProviding {
         let scope: SetPropertyRequest.Scope
         let converted: PropValue
         let wanted = arguments.string("scope")
+        if arguments.raw["scope"] != nil, !["view", "layer", "custom"].contains(wanted ?? "") {
+            throw ToolError("scope must be view, layer, or custom.")
+        }
         if wanted != "layer", wanted != "custom", let current = bag.view[property] {
             scope = .view
             converted = try Self.convert(value, like: current, declared: nil, property: property)
@@ -812,9 +843,13 @@ public struct MCPToolbox: MCPToolProviding {
         }
 
         let request = SetPropertyRequest(objectID: id, scope: scope, change: PropertyChange(property: property, value: converted))
-        _ = try await send(.setProperty(request), to: app)
+        let outcome = try await editHistory.apply(.setProperty(request), peer: app.id, android: app.platform == .android, origin: "Agent") {
+            try await send($0, to: app)
+        }
         await inspector.appDidChange(app.id)
-        return .text("Set \(property) = \(Self.describe(converted)) on view #\(id). \(Self.liveChangeNote)")
+        let message = outcome.recorded?.summary ?? "Requested \(property) on view #\(id)."
+        let text = [message, outcome.note, Self.liveChangeNote].compactMap { $0 }.joined(separator: " ")
+        return .report(text, data: outcome.json)
     }
 
     /// Shape a JSON value like the property's current value, so `"#FF0000"`
@@ -924,20 +959,28 @@ public struct MCPToolbox: MCPToolProviding {
             priority: arguments.double("priority").map(Float.init),
             isActive: arguments.bool("active")
         )
+        guard arguments.raw["constant"] == nil || change.constant != nil,
+              arguments.raw["priority"] == nil || change.priority != nil,
+              arguments.raw["active"] == nil || change.isActive != nil else {
+            throw ToolError("constant and priority must be numbers. active must be a boolean.")
+        }
         guard change.constant != nil || change.priority != nil || change.isActive != nil else {
             throw ToolError("Give at least one of constant, priority, active.")
         }
         let request = SetConstraintRequest(constraintID: constraintID, anchorObjectID: viewID, change: change)
-        _ = try await send(.setConstraint(request), to: app)
+        let outcome = try await editHistory.apply(.setConstraint(request), peer: app.id, android: app.platform == .android, origin: "Agent") {
+            try await send($0, to: app)
+        }
         await inspector.appDidChange(app.id)
 
-        var result = "Changed constraint #\(constraintID). \(Self.liveChangeNote)"
+        var result = [outcome.recorded?.summary ?? "Requested constraint #\(constraintID).",
+                      outcome.note, Self.liveChangeNote].compactMap { $0 }.joined(separator: " ")
         if case .screenDescription(let screen)? = try? await send(
             .describeScreen(ScreenDescriptionRequest(rootID: viewID, maxDepth: 0)), to: app
         ), let node = screen.roots.first {
             result += "\nThe view is now: " + formatter.line(for: node)
         }
-        return .text(result)
+        return .report(result, data: outcome.json)
     }
 
     private func navigate(_ arguments: Arguments) async throws -> MCPToolResult {
@@ -968,6 +1011,18 @@ public struct MCPToolbox: MCPToolProviding {
 
     private func setLanguage(_ arguments: Arguments) async throws -> MCPToolResult {
         let app = try await targetApp(arguments)
+        guard await lab.reserve(app.id) else { throw ToolError("A language test is already running for this app.") }
+        do {
+            let result = try await changeLanguage(arguments, app: app)
+            await lab.release(app.id)
+            return result
+        } catch {
+            await lab.release(app.id)
+            throw error
+        }
+    }
+
+    private func changeLanguage(_ arguments: Arguments, app: MCPApp) async throws -> MCPToolResult {
         var language = arguments.string("language")
         if language == "system" || language == "" { language = nil }
         let direction: LayoutDirectionMode
@@ -1016,7 +1071,8 @@ public struct MCPToolbox: MCPToolProviding {
         let app = try await targetApp(arguments)
         guard let key = arguments.string("key"), !key.isEmpty else { throw ToolError("key is required.") }
         let suite = arguments.string("suite")
-        guard let value = arguments.raw["value"], !value.isNull else {
+        guard let value = arguments.raw["value"] else { throw ToolError("value is required. Use null to remove the key.") }
+        if value.isNull {
             _ = try await send(.userDefaultsDelete(suite: suite, key: key), to: app)
             return .text("Removed \(key) from \(app.name)'s \(Self.defaultsName(app)).")
         }
@@ -1041,25 +1097,31 @@ public struct MCPToolbox: MCPToolProviding {
         let overview = await inspector.overview()
         guard !overview.simulators.isEmpty else { throw ToolError("No simulator is booted.") }
 
-        let simulator: MCPSimulator
-        if let wanted = arguments.string("simulator") {
-            guard let match = overview.simulators.first(where: {
+        let candidates: [MCPSimulator]
+        if arguments.raw["simulator"] != nil {
+            guard let wanted = arguments.string("simulator"), !wanted.isEmpty else {
+                throw ToolError("simulator must be a device name, UDID or adb serial.")
+            }
+            candidates = overview.simulators.filter {
                 $0.udid.caseInsensitiveCompare(wanted) == .orderedSame || $0.name.caseInsensitiveCompare(wanted) == .orderedSame
-            }) else {
+            }
+            guard !candidates.isEmpty else {
                 throw ToolError("No booted simulator matches \"\(wanted)\". Booted: "
                     + overview.simulators.map { "\($0.name) (\($0.udid))" }.joined(separator: ", "))
             }
-            simulator = match
-        } else if let running = overview.apps.first(where: { $0.bundleIdentifier == bundle })?.simulatorUDID
-                    .flatMap({ udid in overview.simulators.first { $0.udid == udid } })
-                    ?? overview.simulators.first(where: { $0.appsWithoutAgent.contains(bundle) }) {
-            simulator = running
-        } else if overview.simulators.count == 1 {
-            simulator = overview.simulators[0]
         } else {
-            throw ToolError("Say which simulator with simulator=<name or udid>. Booted: "
-                + overview.simulators.map { "\($0.name) (\($0.udid))" }.joined(separator: ", "))
+            let running = overview.simulators.filter { device in
+                device.appsWithoutAgent.contains(bundle) || overview.apps.contains {
+                    $0.bundleIdentifier == bundle && $0.simulatorUDID == device.udid
+                }
+            }
+            candidates = running.isEmpty ? overview.simulators : running
         }
+        guard candidates.count == 1 else {
+            throw ToolError("Say which device with simulator=<UDID or adb serial>. Matches: "
+                + candidates.map { "\($0.name) (\($0.udid))" }.joined(separator: ", "))
+        }
+        let simulator = candidates[0]
 
         func instances(in apps: [MCPApp]) -> [MCPApp] {
             apps.filter { $0.bundleIdentifier == bundle && $0.simulatorUDID == simulator.udid }

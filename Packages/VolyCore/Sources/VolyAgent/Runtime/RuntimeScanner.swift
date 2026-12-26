@@ -14,7 +14,25 @@ import VolyCodables
 /// anything registered explicitly through `CustomInspectableRegistry`.
 @MainActor
 public enum RuntimeScanner {
+    /// UIKit can render secure input in nested views. A registered property
+    /// or an app-specific getter on any of these may expose the original text.
+    static func isSecure(_ view: UIView) -> Bool {
+        var ancestor: UIView? = view
+        while let current = ancestor {
+            if (current as? UITextInputTraits)?.isSecureTextEntry == true { return true }
+            ancestor = current.superview
+        }
+        return false
+    }
+
     public static func scan(view: UIView) -> [CustomPropDescriptor] {
+        if isSecure(view) {
+            // Keep automation able to enter test data. Never call a getter
+            // on the field or a descendant, even one registered by the app.
+            guard view is UITextField || view is UITextView else { return [] }
+            return [CustomPropDescriptor(name: "text", declaredType: .string, isReadOnly: false,
+                                         source: .registered, currentValue: .null)]
+        }
         var results: [String: CustomPropDescriptor] = [:]
         let excluded = Self.excludedNames
 

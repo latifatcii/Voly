@@ -142,13 +142,18 @@ final class ComposeProperties {
 
     private static void semantics(ComposeTree.Item item, Rows rows) {
         Map<String, Object> semantics = item.semantics;
+        if (item.secure) {
+            String value = ComposeTree.string(semantics.get("EditableText"));
+            if (value != null) rows.string("text", "(secure text, " + value.length() + " characters)");
+            rows.string("testTag", item.testTag);
+            return;
+        }
         boolean field = semantics.containsKey("EditableText") || semantics.containsKey("SetText");
         String text = ComposeTree.joined(semantics.get("Text"));
         String editable = ComposeTree.string(semantics.get("EditableText"));
         if (field) {
-            boolean password = semantics.containsKey("Password");
             if (editable != null) {
-                rows.string("text", password ? "(secure text, " + editable.length() + " characters)" : editable);
+                rows.string("text", editable);
             }
             // A field's own Text is its label or placeholder.
             rows.string("hint", text);
@@ -309,7 +314,7 @@ final class ComposeProperties {
     private static void modifiers(ComposeTree.Item item, View host, Rows rows) {
         // A password field's modifiers hold what was typed in ways that can't
         // be told from their other arguments: they are named, and not read.
-        boolean secure = item.semantics.containsKey("Password");
+        boolean secure = item.secure;
         int listed = 0;
         for (Object modifier : item.modifiers) {
             Object element = Reflect.get(modifier, "getModifier");

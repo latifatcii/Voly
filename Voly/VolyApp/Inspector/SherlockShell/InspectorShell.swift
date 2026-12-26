@@ -7,6 +7,7 @@ import VolyProtocol
 /// tab's content, and a footer with the connected app and runtime actions.
 struct InspectorShell: View {
     @Bindable var session: InspectorSession
+    @State private var labState = LabPanelState()
     @State private var pane: InspectorPane
 
     init(session: InspectorSession, initialTab: DetailTab = .hierarchy) {
@@ -175,7 +176,9 @@ struct InspectorShell: View {
                 NoSelectionView()
             }
         case .userDefaults:
-            UserDefaultsPanel(session: session)
+            UserDefaultsPanel(session: session).id(session.state.activePeerID)
+        case .lab:
+            InspectionLabPanel(session: session, model: labState).id(session.state.activePeerID)
         case .urlTester:
             URLTesterPanel(session: session)
         }

@@ -185,6 +185,8 @@ public enum Command: Codable, Sendable {
     case navigate(NavigationAction)
     /// The view tree with each view's content, styling and layout flags.
     case describeScreen(ScreenDescriptionRequest)
+    /// iOS only. Sample UIKit hit tests without delivering touches.
+    case diagnoseTap(objectID: ObjectID)
 }
 
 public enum Response: Codable, Sendable {
@@ -207,6 +209,7 @@ public enum Response: Codable, Sendable {
     case navigationState(NavigationState)
     case navigationResult(NavigationResult)
     case screenDescription(ScreenDescription)
+    case tapDiagnosis(TapDiagnosis)
     case ack
     case pong
     case error(InspectorError)

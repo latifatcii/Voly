@@ -36,7 +36,7 @@ func sendToAndroidAgent(_ endpoint: AndroidAgentEndpoint, _ command: Command) as
     return try await client.send(command)
 }
 
-private func makeAndroidIntegration(_ arguments: [String]) throws -> AndroidIntegration {
+func makeAndroidIntegration(_ arguments: [String]) throws -> AndroidIntegration {
     let adbURL: URL
     if let explicit = option("--adb", in: arguments) {
         adbURL = URL(fileURLWithPath: explicit)
@@ -47,8 +47,15 @@ private func makeAndroidIntegration(_ arguments: [String]) throws -> AndroidInte
     }
     let directory = option("--agent-dir", in: arguments)
         ?? ProcessInfo.processInfo.environment["VOLY_ANDROID_AGENT_DIR"]
-        ?? "Voly/AndroidAgentPayload"
-    let payload = try AndroidAgentPayload.load(from: [URL(fileURLWithPath: directory)])
+    let directories: [URL]
+    if let directory {
+        directories = [URL(fileURLWithPath: directory)]
+    } else if let resources = Bundle.main.resourceURL, Bundle.main.bundleURL.pathExtension == "app" {
+        directories = [resources, resources.appendingPathComponent("AndroidAgentPayload")]
+    } else {
+        directories = [URL(fileURLWithPath: "Voly/AndroidAgentPayload")]
+    }
+    let payload = try AndroidAgentPayload.load(from: directories)
     return AndroidIntegration(adb: AdbClient(executable: adbURL), payload: payload)
 }
 
@@ -142,7 +149,7 @@ private func runAndroid(_ verb: String, _ positional: [String], _ integration: A
             provider: MCPToolbox(inspector: AndroidDirectInspector(
                 integration: integration, serials: positional.first.map { Set([$0]) }, send: sendToAndroidAgent
             ))
-        ))
+        ), onClose: { await integration.releaseAll() })
 
     default:
         throw Failure("unknown android command \(verb)")

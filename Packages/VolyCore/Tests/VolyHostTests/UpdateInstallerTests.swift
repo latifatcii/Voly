@@ -1,4 +1,5 @@
 #if os(macOS)
+import Security
 import XCTest
 @testable import VolyHost
 
@@ -187,6 +188,37 @@ final class UpdateInstallerTests: XCTestCase {
             XCTAssertTrue(detail.contains("not signed"), detail)
         }
         try assertUntouched(app)
+    }
+
+    func test_developer_id_policy_is_valid_and_bound_to_the_running_identity() throws {
+        let policy = try UpdateInstaller.developerIDRequirement(team: "AB12CD34EF", identifier: identifier)
+        var requirement: SecRequirement?
+        XCTAssertEqual(SecRequirementCreateWithString(policy as CFString, [], &requirement), errSecSuccess)
+        XCTAssertTrue(policy.contains("identifier \"\(identifier)\""))
+        XCTAssertTrue(policy.contains("certificate leaf[subject.OU] = \"AB12CD34EF\""))
+        XCTAssertThrowsError(try UpdateInstaller.developerIDRequirement(team: nil, identifier: identifier))
+        XCTAssertThrowsError(try UpdateInstaller.developerIDRequirement(team: "AB12CD34EF", identifier: nil))
+        XCTAssertThrowsError(try UpdateInstaller.developerIDRequirement(team: "ABC\n", identifier: identifier))
+        XCTAssertThrowsError(try UpdateInstaller.developerIDRequirement(team: "AB12CD34EF", identifier: "\""))
+    }
+
+    func test_ad_hoc_update_is_allowed_only_for_an_ad_hoc_installation() async throws {
+        let fixture = scratch.appendingPathComponent("fixture")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: fixture)
+        let shell = SystemShellExecutor()
+        let signed = try await shell.run(
+            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["--force", "--sign", "-", "--identifier", identifier, fixture.path], environment: nil)
+        XCTAssertEqual(signed.exitCode, 0, String(decoding: signed.stderr, as: UTF8.self))
+        let legacy = await UpdateInstaller.signatureProblem(for: fixture, shell: shell, requirement: { nil })
+        XCTAssertNil(legacy)
+        let policy = try UpdateInstaller.developerIDRequirement(team: "AB12CD34EF", identifier: identifier)
+        let problem = await UpdateInstaller.signatureProblem(for: fixture, shell: shell, requirement: { policy })
+        XCTAssertTrue(problem?.contains("same team") == true, problem ?? "accepted ad-hoc update")
+        let unknown = await UpdateInstaller.signatureProblem(for: fixture, shell: shell) {
+            throw UpdateInstaller.Failure.signatureInvalid("No identity")
+        }
+        XCTAssertNotNil(unknown)
     }
 
     func test_an_image_without_the_app_installs_nothing() async throws {

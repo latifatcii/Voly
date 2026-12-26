@@ -120,6 +120,11 @@ check "same process, not relaunched" kill -0 "$PID"
 wait
 check "debugger saw the agent image and detached cleanly" bash -c "grep -q 'VolyAgent.dylib' '$WORK/lldb.log' && grep -q 'detached' '$WORK/lldb.log'"
 
+echo "== live checks on an isolated simulator"
+AUDIT=$("$VOLYCTL" check --ios "$UDID" --app "$BUNDLE" --format json)
+check "direct CLI audit identifies the screen" contains "$AUDIT" "$BUNDLE"
+check "direct CLI audit returns findings" contains "$AUDIT" '"findings"'
+
 echo "== localization"
 STATE=$(send '{"localizationState":{}}')
 check "languages discovered" contains "$STATE" '"code" : "ar"'

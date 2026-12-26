@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum DetailTab: String, CaseIterable, Identifiable, Hashable {
-    case simulators, hierarchy, layout, props, userDefaults, urlTester
+    case simulators, hierarchy, layout, props, userDefaults, urlTester, lab
 
     var id: String { rawValue }
 
@@ -13,6 +13,7 @@ enum DetailTab: String, CaseIterable, Identifiable, Hashable {
         case .props: return "slider.horizontal.3"
         case .userDefaults: return "tray.full"
         case .urlTester: return "link"
+        case .lab: return "flask"
         }
     }
 
@@ -25,6 +26,7 @@ enum DetailTab: String, CaseIterable, Identifiable, Hashable {
         case .props: return "Properties"
         case .userDefaults: return "User Defaults"
         case .urlTester: return "URL Tester"
+        case .lab: return "Inspection Lab"
         }
     }
 
@@ -33,7 +35,7 @@ enum DetailTab: String, CaseIterable, Identifiable, Hashable {
     var isAboutSelection: Bool {
         switch self {
         case .hierarchy, .layout, .props: return true
-        case .simulators, .userDefaults, .urlTester: return false
+        case .simulators, .userDefaults, .urlTester, .lab: return false
         }
     }
 
@@ -41,7 +43,7 @@ enum DetailTab: String, CaseIterable, Identifiable, Hashable {
     var requiresSelection: Bool {
         switch self {
         case .layout, .props: return true
-        case .simulators, .hierarchy, .userDefaults, .urlTester: return false
+        case .simulators, .hierarchy, .userDefaults, .urlTester, .lab: return false
         }
     }
 }

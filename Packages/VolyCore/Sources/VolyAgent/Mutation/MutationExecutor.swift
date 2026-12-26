@@ -34,6 +34,16 @@ public final class MutationExecutor {
             try LayerOps.apply(request.change, to: view.layer)
         case .custom:
             guard let view = target as? UIView else { throw InspectorError.objectGone(request.objectID) }
+            if RuntimeScanner.isSecure(view) {
+                // Avoid KVC, custom callbacks and text style caches on secure inputs.
+                guard request.change.property == "text", case let .string(text) = request.change.value else {
+                    throw InspectorError.unsupportedProperty(request.change.property)
+                }
+                if let field = view as? UITextField, field.isSecureTextEntry { field.text = text }
+                else if let field = view as? UITextView, field.isSecureTextEntry { field.text = text }
+                else { throw InspectorError.unsupportedProperty(request.change.property) }
+                return
+            }
             try CustomOps.apply(request.change, to: view, texts: texts)
         }
     }
@@ -43,7 +53,14 @@ public final class MutationExecutor {
             throw InspectorError.objectGone(request.constraintID)
         }
         let anchor = registry.object(for: request.anchorObjectID) as? UIView
+        if let p = request.change.priority {
+            guard (1...1000).contains(p) else { throw InspectorError.unsupportedValue }
+            if constraint.isActive, (constraint.priority == .required) != (p == 1000) {
+                throw InspectorError.unavailable("An installed constraint cannot cross required priority.")
+            }
+        }
         if let c = request.change.constant {
+            guard c.isFinite else { throw InspectorError.unsupportedValue }
             constraint.constant = CGFloat(c)
         }
         if let p = request.change.priority {
@@ -52,8 +69,9 @@ public final class MutationExecutor {
         if let active = request.change.isActive {
             constraint.isActive = active
         }
-        anchor?.setNeedsLayout()
-        anchor?.layoutIfNeeded()
+        let container = anchor?.window ?? anchor?.superview ?? anchor
+        container?.setNeedsLayout()
+        container?.layoutIfNeeded()
     }
 }
 
@@ -68,9 +86,9 @@ enum ViewOps {
         case "clipsToBounds":
             view.clipsToBounds = try change.value.asBool()
         case "backgroundColor":
-            view.backgroundColor = UIColor(cgColor: try change.value.asColor().cg)
+            view.backgroundColor = change.value == .null ? nil : UIColor(cgColor: try change.value.asColor().cg)
         case "tintColor":
-            view.tintColor = UIColor(cgColor: try change.value.asColor().cg)
+            view.tintColor = change.value == .null ? nil : UIColor(cgColor: try change.value.asColor().cg)
         case "contentMode":
             let raw = Int(try change.value.asInt())
             if let mode = UIView.ContentMode(rawValue: raw) {
@@ -95,9 +113,9 @@ enum LayerOps {
         case "borderWidth":
             layer.borderWidth = CGFloat(try change.value.asDouble())
         case "borderColor":
-            layer.borderColor = try change.value.asColor().cg
+            layer.borderColor = change.value == .null ? nil : try change.value.asColor().cg
         case "shadowColor":
-            layer.shadowColor = try change.value.asColor().cg
+            layer.shadowColor = change.value == .null ? nil : try change.value.asColor().cg
         case "shadowOpacity":
             layer.shadowOpacity = Float(try change.value.asDouble())
         case "shadowRadius":

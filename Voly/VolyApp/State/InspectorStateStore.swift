@@ -56,6 +56,7 @@ final class InspectorStateStore {
         propertyBag = nil
         constraints = []
         userDefaults = []
+        urlHistory = []
         agent = nil
         localization = nil
         navigation = .unavailable
@@ -86,10 +87,25 @@ final class InspectorStateStore {
 
     private func merge(target: ViewNode, with subtree: ViewNode) -> ViewNode {
         if target.id == subtree.id {
-            return subtree
+            return preservingChildren(of: target, in: subtree)
         }
         guard let children = target.childrenInline else { return target }
-        let newChildren = children.map { merge(target: $0, with: subtree) }
+        return replacingChildren(of: target, with: children.map { merge(target: $0, with: subtree) })
+    }
+
+    private func preservingChildren(of old: ViewNode, in node: ViewNode) -> ViewNode {
+        guard let children = old.childrenInline else { return node }
+        let existing = Dictionary(children.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard let fresh = node.childrenInline else {
+            let kept = node.childIDs.compactMap { existing[$0] }
+            return kept.count == node.childIDs.count ? replacingChildren(of: node, with: kept) : node
+        }
+        return replacingChildren(of: node, with: fresh.map { child in
+            existing[child.id].map { preservingChildren(of: $0, in: child) } ?? child
+        })
+    }
+
+    private func replacingChildren(of target: ViewNode, with newChildren: [ViewNode]) -> ViewNode {
         return ViewNode(
             id: target.id,
             className: target.className,

@@ -6,6 +6,9 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
 | --- | --- |
 | ![The inspector's view tree with a selected label](assets/inspector-tree.png) | ![Frame, bounds and constraints of the selected view](assets/inspector-layout.png) |
 
+- Scan for layout issues, try a fix and [save a regression check](AUDITS.md) for the inspector, MCP or CI
+- Review and undo live edits made by you or an agent, then apply supported source changes after reviewing the diff
+- Compare layouts, record motion, test translations and export measurable screenshots from **Inspection Lab**
 - Inspect the full view hierarchy and pick views by clicking them in the simulator
 - Edit `UIView` / `CALayer` properties and Auto Layout constraints live
 - Measure the distance between two views
@@ -21,11 +24,7 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
 
 1. Download `Voly-<version>.dmg` from [Releases](https://github.com/latifatcii/Voly/releases).
 2. Open it and drag **Voly** into **Applications**.
-3. Open Voly. The build is not notarized, so macOS blocks the first launch: right-click the app and choose **Open**, or allow it under **System Settings → Privacy & Security**. From a terminal you can clear the flag instead:
-
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/Voly.app
-   ```
+3. Open Voly. The 2.0.0 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
 
 Requirements: macOS 14 or later, and Xcode with at least one iOS Simulator runtime. Runtime integration is verified on Xcode 26.2 with the iOS 18.3 and 26.2 simulator runtimes and on Xcode 27.2 with the iOS 27.2 runtime; on a runtime it can't work with, Voly says so instead of guessing. Simulators are shown by Simulator.app through Xcode 26 and by Device Hub from Xcode 27; Voly works next to either.
 
@@ -35,8 +34,8 @@ Voly asks GitHub once a day whether a newer release is out. **Check for Updates�
 
 When there is a newer release Voly shows its notes and, if you agree, downloads the disk image, checks it against the size and checksum GitHub lists for it, puts the new app in place of the installed one and reopens it. Nothing is installed without asking, and a failed update leaves the installed copy as it was.
 
-- Releases are not signed with a developer certificate, so an update is trusted as far as GitHub is: it comes over HTTPS from this repository's releases, and there is no signature of the author's to check it against.
-- For the same reason macOS asks for the Accessibility permission again after each update.
+- Starting with 2.0.0, a Developer ID build verifies the expected app identifier and developer team on every architecture before installing an update. Older ad hoc copies only check the download and signature integrity.
+- Voly asks for Accessibility when you request live hover measurements on iOS. You can run MCP and scan an app without granting it.
 - A copy that cannot replace itself (run from the disk image, or in a folder you cannot write to) sends you to the release page instead.
 
 For Android: `adb` (the Android SDK's platform-tools, as installed by Android Studio) and an emulator running Android 8 (API 26) or later. Nothing else to set up, and nothing changes for you if you don't use Android — see [Android emulators](#android-emulators).
@@ -65,6 +64,33 @@ Integration applies to every booted simulator by default. Switch a simulator off
 
 An app launched with `VOLY_DISABLE=1` in its environment is never instrumented.
 
+## Find a problem and keep it fixed
+
+Open **Simulators → Try a sample** to work through a truncated title and an undersized button without a device. All changes in this demo stay in memory. The same sample is available with `audit_screen` and `{"demo":true}` or with the CLI bundled in the disk image.
+
+```sh
+/Applications/Voly.app/Contents/MacOS/volyctl check --demo --format json
+```
+
+1. Open **View Tree → Scan issues** on a live screen. Search visible text or select a finding. Review automatic warnings and ignore intentional exceptions by identifier.
+2. Inspect **Properties → Diagnose tap** for hit-test candidates. UIKit probes the center and four corners without sending an action. SwiftUI uses its host. Android estimates likely blockers from geometry and properties. Gesture completion still needs manual verification.
+3. Edit a property or a constraint. **Live edits** in Layout and Properties lets you review measured changes and undo or redo supported edits while the process is alive. Voly verifies the current value before replay and excludes text input from history.
+4. Choose **Review** to copy a fix summary or review a source diff. Voly can replace some unambiguous Swift property and named constraint literals and Android XML dimensions. Every write needs an explicit local confirmation. Save pending editor changes first. Live undo applies to the running app only.
+5. Use **Checks → Save check for selection** on a uniquely named view. Rebuild and verify the check, export it to your project and run it in CI. See [checks, tokens, JSON and JUnit](AUDITS.md) for examples and failure semantics.
+
+### Inspection Lab
+
+Open the flask tab to take a baseline and compare it after an edit, relaunch or device switch. Voly retains up to 16 baselines in memory. Across processes, unique identifiers pair the views. Review unmatched counts and partial results before drawing conclusions.
+
+| Layout and tools | Inspection Lab |
+| --- | --- |
+| ![Property editor and tap diagnosis](assets/inspector-properties.png) | ![Inspection Lab with timeline, language checks and screenshot options](assets/inspector-lab.png) |
+
+- **Wait for view** requires two stable readings. For a selected view, **Explain layout** gathers available sizing inputs and **Record 5 seconds** samples the frame and parent. UIKit also reports presentation frames during animations. Fast changes can occur between samples.
+- **Language checks** tests up to 24 language and device pairs. Select additional running processes explicitly. Voly tries to restore the previous language and direction, including after a failed scan. A disconnected app may require manual restoration. Activity recreation can change navigation. Review partial results and unmasked thumbnails locally.
+- **Measurable screenshot** exports a standalone HTML file with baked-in masks and view geometry. Select two views offline to see sizes, gaps and edge offsets. Detected text is masked by default. Add IDs for other sensitive regions and review the pixels before sharing. Images, custom drawing and text outside reported frames can remain visible.
+- **User Defaults** has a searchable key list and explicit value types. The default string type keeps leading zeroes. Android may enforce an existing preference’s stored type.
+
 ## Android emulators
 
 Run a **debug build** of your app in an Android emulator — from Android Studio, Gradle or `adb` — and it shows up in Voly's **Simulators** tab under **Android** within a few seconds. Select it, or click one of its views in pick mode, and everything above works on it: the view tree, properties, live edits, measuring, screenshots, language switching, navigation, preferences, deep links, Jump to Source and the MCP tools.
@@ -84,7 +110,7 @@ What Android things are called in Voly:
 | Language | the app's per-app language on Android 13+; activities are recreated in it |
 | Dismiss / Pop / Pop to Root | close a dialog, bottom sheet or popup / Back / empty the back stack |
 | A view in the tree | also a node of Jetpack Compose content: a `Text`, a `Row`, a `Button` |
-| SwiftUI accessibility elements (MCP) | Jetpack Compose semantics: text, role, state, test tag, bounds |
+| SwiftUI accessibility elements | Jetpack Compose semantics: text, role, state, test tag, bounds |
 | Jump to Source | your Kotlin or Java class, or the layout XML that declares the view's id, opened in Android Studio |
 
 Measuring works as on iOS: with a view selected in pick mode, hover another one in the emulator, or another row in Voly's tree, and the distance is drawn live. Dragging from the selected view in the emulator does the same. Hovering needs no Accessibility permission here; it works when the emulator window shows just the display under its title bar, not when it draws a device frame around it.
@@ -129,7 +155,7 @@ UINavigationTransitionView #9 › UIViewControllerWrapperView #10 › UIView #11
     UILabel #14 16,158 278.7×20.3 "Switch languages from the…" font=System Regular 17 color=#3C3C43@60% ⚠ text truncated
     UIButton #20 16,388.3 122.3×34.3 "Show Details" font=System Regular 17 color=#FFFFFF bg=#007AFF radius=6
     _UIHostingView<Row> #21 16,436.7 131.3×19.3
-      ~ "Hello from SwiftUI" staticText 16,436.7 131.3×19.3
+      ~ #22 "Hello from SwiftUI" staticText 16,436.7 131.3×19.3
 ```
 
 | Tool | What it does |
@@ -142,15 +168,23 @@ UINavigationTransitionView #9 › UIViewControllerWrapperView #10 › UIView #11
 | `list_apps`, `get_app_state`, `get_user_defaults` | Simulators and apps, navigation stack, languages, defaults |
 | `set_property`, `set_constraint` | Try a fix in the running app before touching source |
 | `navigate`, `set_language`, `open_url`, `set_user_default`, `relaunch_app` | Move the app into the state to look at |
+| `audit_screen`, `make_check`, `verify_fix` | Find issues, capture a reusable check and rerun it by stable identifier |
+| `snapshot_screen`, `diff_screen`, `wait_for_view` | Compare screens and wait for stable layout |
+| `explain_layout`, `record_layout`, `diagnose_tap` | Inspect sizing, movement and touch routing |
+| `smart_screenshot` | Save `structuredContent.html` as a local HTML file |
+| `test_localizations` | Audit selected languages and optionally test other devices using exact handles in `additional_apps` |
+| `get_edit_history`, `undo_changes`, `redo_changes` | Review reversible edits and replay by `edit_id` |
+| `prepare_source_change`, `apply_source_change` | Produce a fix summary and request a local approval for a supported source change |
 
-Good to know:
+All 32 tools are listed through MCP. Reports retain readable text and expose structured results in `structuredContent`. For ambiguous app names, bundle IDs and process IDs, pass the exact `handle` from `list_apps` as `app`. Use `set_user_default` with an explicit `null` to delete a key. Omitting the value is an error.
+
 
 - **Local only.** The agent starts `Voly --mcp`, which talks to the running Voly over a socket in `~/Library/Developer/Voly/` that only your user can open. Nothing listens on the network.
-- **You decide how much.** Menu bar → **AI Agents** has one switch for inspecting and one for changing the app. With the second off, agents can look but not touch. A small **Agent** mark in Voly's footer shows when one is at work.
+- **Access controls.** Fresh installations start in read-only mode. Under **AI Agents** you can disable inspection, enable edits for just the current process, or allow edits globally. Relaunch, multi-device writes and source approval requests require global edit permission. Preference values have their own switch and start hidden. Previously saved edit preferences are respected.
+- **Direct CLI clients.** `mcp-direct` connects to the agents independently with write access. Use isolated devices. The app’s permission switches only govern its own socket. Direct clients cannot approve source patches.
 - **Voly starts when it is needed.** Having the server configured doesn't launch anything; the first tool call starts Voly if it isn't running. Apps launched after that are inspectable.
 - **After updating Voly, relaunch apps that were already running.** A running app keeps the agent it was launched with. `list_apps` marks such apps, and they need one more launch (Run from Xcode is enough) before their screen can be read.
-- **Changes are live, not saved.** `set_property` and `set_constraint` change the running app only — the agent still has to make the real change in your source.
-- **An agent sees what you can see in Voly**, including the app's `UserDefaults`. Text typed into secure text fields is withheld.
+- **User data.** Voly withholds secure text fields from text reports. Ordinary on-screen text, screenshots, optional translation previews, source paths and explicit preference values can contain sensitive information.
 - **SwiftUI** content is reported through its accessibility elements: text, role and frame, but not font or color. To read it, Voly switches on application accessibility in that simulator the first time an agent asks — the same switch Xcode's Accessibility Inspector uses.
 - **Jetpack Compose** content is reported through its semantics tree in the same way, without changing any setting. Each node comes with its id, so an agent can ask about it with `get_view`, select it, take its screenshot, or list the layout nodes inside it with `get_screen`. A Compose node you select in Voly is read by `get_selection` like a view, with its text style and modifiers.
 
@@ -199,7 +233,7 @@ Nothing is written into the simulator runtime, Xcode, or macOS settings, and phy
 ## Limitations
 
 - **Simulators only.** The SDK (below) can run on a device and advertise itself on the local network, but that path is not exercised.
-- **UIKit.** SwiftUI views appear as the UIKit views that host them. AI agents additionally get SwiftUI's accessibility elements (text, role, frame), not its fonts or colors.
+- **SwiftUI.** Use the SwiftUI switch in View Tree to include read-only accessibility elements. Select, measure or crop elements with an ID. Detail depends on what the app exposes. Fonts and colors are unavailable for these elements.
 - **Language refresh is exact, not exhaustive.** Text already on screen is rewritten only when it is exactly a value from one of the app's `.strings` tables. Formatted strings, plurals, hard-coded text and SwiftUI `Text` keep their old language until their screen is rebuilt. Editable text is never touched.
 - **Source lookup needs debug info** (a Debug build, or a dSYM LLDB can find). Without it you get a file-name match.
 - **Private API.** The bridge relies on a private RunningBoard method. It checks for it on every load and refuses to hook otherwise, but a future iOS runtime can remove it.
@@ -224,7 +258,7 @@ Android:
 
 Simulator apps don't need this. Link `VolyAgent` when you want to register custom properties, or to run the agent from inside your own build instead of having it loaded for you.
 
-1. Add this repository as a Swift package and link the `VolyAgent` library into your app target.
+1. Clone this repository. In Xcode, add the local package at [Packages/VolyCore](Packages/VolyCore/Package.swift) and link the `VolyAgent` library into your app target.
 2. At scene setup, wrap your root view controller:
 
    ```swift
@@ -264,6 +298,12 @@ xcodebuild -project Voly.xcodeproj -scheme Voly -destination 'platform=macOS' bu
 # Unit tests (host logic, protocol, MCP server and tools, localization support)
 (cd Packages/VolyCore && swift test)
 
+# CLI and report tests without a device
+scripts/audit-test.sh
+
+# UIKit and shared model tests on a booted simulator
+scripts/ios-agent-test.sh <booted-simulator-udid>
+
 # End-to-end check against a booted simulator
 scripts/integration-test.sh <booted-simulator-udid>
 
@@ -284,8 +324,12 @@ scripts/android-integration-test.sh [<adb-serial>]
 # --java-only rebuilds just the Java, without the NDK
 AndroidAgent/build.sh
 
-# A distributable DMG in build/dist
+# Universal app, CLI and simulator libraries in build/dist (ad hoc by default)
 scripts/package-release.sh
+
+# Distribution build using a local Developer ID Application identity
+# Optionally export VOLY_NOTARY_PROFILE with a stored notarytool profile
+VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.0.0
 ```
 
 ```

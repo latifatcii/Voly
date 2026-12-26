@@ -25,7 +25,7 @@ public struct ViewNode: Codable, Sendable, Identifiable, Hashable {
     public let hasNonIdentityTransform: Bool?
     public let windowFrame: CGRectCodable?
     /// What the node says, for telling one `Text` from the next in the tree:
-    /// a Compose node's text or content description. Views don't send one.
+    /// display text or a short accessibility label. Secure text is omitted.
     public let label: String?
 
     public init(

@@ -61,6 +61,8 @@ final class ComposeTree {
         private String name;
         /** What the node says: its text, or its content description. */
         String label;
+        /** Password semantics also protect descendants that draw the actual text. */
+        boolean secure;
         String testTag;
         /** Bounds in the host view's coordinates, in pixels. */
         RectF local;
@@ -335,6 +337,7 @@ final class ComposeTree {
             count++;
             item.ref = ComposeNode.of(host, id);
             item.parent = parent;
+            item.secure = item.semantics.containsKey("Password") || (parent != null && parent.secure);
             content.byId.put(id, item);
             if (parent != null) parent.children.add(item);
             else content.roots.add(item);
@@ -344,11 +347,12 @@ final class ComposeTree {
         /** What needs the children to be known. */
         private void finish(Item item) {
             item.testTag = string(item.semantics.get("TestTag"));
-            String text = joined(item.semantics.get("Text"));
-            // What is typed into a password field stays in the app, whatever Compose puts here.
-            if (text == null && !item.semantics.containsKey("Password")) text = string(item.semantics.get("EditableText"));
-            if (text == null) text = joined(item.semantics.get("ContentDescription"));
-            item.label = shortened(text);
+            if (!item.secure) {
+                String text = joined(item.semantics.get("Text"));
+                if (text == null) text = string(item.semantics.get("EditableText"));
+                if (text == null) text = joined(item.semantics.get("ContentDescription"));
+                item.label = shortened(text);
+            }
             item.solid = !item.semantics.isEmpty() || Reflect.get(item.info, "getInteropView") != null;
             for (Object modifier : item.modifiers) {
                 Object element = Reflect.get(modifier, "getModifier");

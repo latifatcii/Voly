@@ -53,8 +53,11 @@ public final class PickEngine {
 
         // Freeze event delivery to every non-overlay window so buttons, gestures,
         // and navigation don't fire while the user is tapping to pick.
-        suspendedWindowInteraction.removeAll(keepingCapacity: true)
-        for other in scene.windows where !other.isVolyOverlay && other !== w {
+        suspendInteraction(in: scene.windows)
+    }
+
+    func suspendInteraction(in windows: [UIWindow]) {
+        for other in windows where !other.isVolyOverlay && other !== pickWindow && suspendedWindowInteraction[other] == nil {
             suspendedWindowInteraction[other] = other.isUserInteractionEnabled
             other.isUserInteractionEnabled = false
         }
@@ -81,6 +84,83 @@ public final class PickEngine {
         // VolyAgentRuntime calls highlight() then pick.exit()), and clearing
         // would erase the highlight instantly. Clearing is driven by the
         // explicit Command.clearSelection path instead.
+    }
+
+    /// Sample UIKit's own hit-test path. No UIEvent or target action is
+    /// dispatched. Restore pick-mode suspension before yielding the main actor.
+    func diagnoseTap(_ id: ObjectID) throws -> TapDiagnosis {
+        guard let scene = try registry.target(for: id).view.window?.windowScene else {
+            throw InspectorError.unavailable("The target has no visible window.")
+        }
+        return try diagnoseTap(id, windows: scene.windows, space: scene.coordinateSpace)
+    }
+
+    /// Explicit windows also let an XCTest host exercise real UIKit hit-testing
+    /// without taking over its key window or requiring a connected scene.
+    func diagnoseTap(_ id: ObjectID, windows input: [UIWindow], space: UICoordinateSpace) throws -> TapDiagnosis {
+        let target = try registry.target(for: id)
+        let view = target.view
+        guard let window = view.window else { throw InspectorError.unavailable("The target has no visible window.") }
+        let suspended = suspendedWindowInteraction
+        for (other, originallyEnabled) in suspended where originallyEnabled {
+            other.isUserInteractionEnabled = true
+        }
+        defer {
+            for (other, originallyEnabled) in suspended where originallyEnabled {
+                other.isUserInteractionEnabled = false
+            }
+        }
+
+        var findings: [String] = []
+        if suspended[window] != nil {
+            findings.append("Pick mode intercepts touches. Exit it before tapping in the app.")
+        }
+        if (view as? UIControl)?.isEnabled == false || target.element?.traits.contains("disabled") == true {
+            findings.append("The selected control is disabled.")
+        }
+        let probes = TapDiagnosis.probes(in: target.localBounds)
+        if probes.isEmpty { findings.append("The selected area has no measurable size.") }
+        var reportedBounds = false
+        var ancestor: UIView? = view
+        while let current = ancestor {
+            let name = "\(String(describing: type(of: current))) #\(registry.id(for: current))"
+            if current.isHidden { findings.append("\(name) is hidden.") }
+            if current.alpha <= 0.01 { findings.append("\(name) has near-zero alpha.") }
+            if !current.isUserInteractionEnabled { findings.append("\(name) has user interaction disabled.") }
+            if current !== view, (current as? UIControl)?.isEnabled == false {
+                findings.append("Parent control \(name) is disabled.")
+            }
+            if !reportedBounds, let center = probes.first?.1,
+               !current.bounds.contains(view.convert(center, to: current)) {
+                findings.append("The center lies outside \(name)’s bounds. UIKit normally skips its children there.")
+                reportedBounds = true
+            }
+            ancestor = current.superview
+        }
+
+        // Exclude Voly's overlays, including the transparent pick window.
+        let windows = input.reversed().filter {
+            !$0.isVolyOverlay && !$0.isHidden && $0.alpha > 0.01 && $0.isUserInteractionEnabled
+        }.sorted { $0.windowLevel.rawValue > $1.windowLevel.rawValue }
+        let samples: [TapDiagnosis.Sample] = probes.map { position, local in
+            let point = view.convert(local, to: window)
+            let inScene = window.convert(point, to: space)
+            var hit: UIView?
+            if space.bounds.contains(inScene) {
+                for other in windows {
+                    if let found = other.hitTest(other.convert(point, from: window), with: nil) {
+                        hit = found
+                        break
+                    }
+                }
+            }
+            return TapDiagnosis.Sample(position: position, point: point,
+                candidateID: hit.map { registry.id(for: $0) },
+                candidateClass: hit.map { String(describing: type(of: $0)) },
+                insideTarget: hit === view || hit?.isDescendant(of: view) == true)
+        }
+        return TapDiagnosis(viewID: id, method: target.element == nil ? .uiKit : .accessibilityHost,
+                            findings: findings, samples: samples)
     }
 
     public func select(at point: CGPoint, sceneID: ObjectID) throws -> ObjectID {

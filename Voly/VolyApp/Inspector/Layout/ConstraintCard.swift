@@ -6,6 +6,7 @@ import VolyProtocol
 struct ConstraintCard: View {
     let constraint: ConstraintNode
     let anchorObjectID: ObjectID
+    let android: Bool
     let onChange: (SetConstraintRequest) -> Void
 
     @State private var isEditing = false
@@ -16,10 +17,12 @@ struct ConstraintCard: View {
     init(
         constraint: ConstraintNode,
         anchorObjectID: ObjectID,
+        android: Bool = false,
         onChange: @escaping (SetConstraintRequest) -> Void
     ) {
         self.constraint = constraint
         self.anchorObjectID = anchorObjectID
+        self.android = android
         self.onChange = onChange
         _active = State(initialValue: constraint.isActive)
         _constantText = State(initialValue: Self.format(constraint.constant))
@@ -67,11 +70,15 @@ struct ConstraintCard: View {
             if constraint.isSystemGenerated {
                 VolyChip(text: "system")
             }
-            Button(isEditing ? "Done" : "Edit") {
-                if isEditing { commitAll() }
-                isEditing.toggle()
+            if android && constraint.identifier == "match_parent" {
+                VolyChip(text: "match_parent")
+            } else {
+                Button(isEditing ? "Done" : "Edit") {
+                    if isEditing { commitAll() }
+                    isEditing.toggle()
+                }
+                .buttonStyle(VolyTextButtonStyle())
             }
-            .buttonStyle(VolyTextButtonStyle())
         }
     }
 
@@ -83,42 +90,50 @@ struct ConstraintCard: View {
                     .frame(maxWidth: 150)
                     .onSubmit(commitConstant)
             }
-            VolyRow(label: "Priority") {
-                TextField("", text: $priorityText)
-                    .volyField()
-                    .frame(maxWidth: 150)
-                    .onSubmit(commitPriority)
-            }
-            VolyRow(label: "Multiplier") {
-                Text(Self.format(constraint.multiplier))
-                    .font(VolyTheme.code())
-                    .foregroundStyle(VolyTheme.faint)
-                    .padding(.horizontal, 7)
-                    .help("Multiplier is read-only; Auto Layout can't change it after creation.")
-            }
-            VolyRow(label: "") {
-                Toggle("Active", isOn: $active)
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .onChange(of: active) { _, newValue in
-                        send(.init(isActive: newValue))
-                    }
-            }
+            if !android { priorityControls }
+        }
+    }
+
+    @ViewBuilder
+    private var priorityControls: some View {
+        VolyRow(label: "Priority") {
+            TextField("", text: $priorityText)
+                .volyField()
+                .frame(maxWidth: 150)
+                .onSubmit(commitPriority)
+                .disabled(constraint.priority == 1000 && constraint.isActive)
+                .help("Installed constraints cannot cross required priority.")
+        }
+        VolyRow(label: "Multiplier") {
+            Text(Self.format(constraint.multiplier))
+                .font(VolyTheme.code())
+                .foregroundStyle(VolyTheme.faint)
+                .padding(.horizontal, 7)
+                .help("Multiplier is read-only; Auto Layout can't change it after creation.")
+        }
+        VolyRow(label: "") {
+            Toggle("Active", isOn: $active)
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .onChange(of: active) { _, newValue in
+                    if newValue != constraint.isActive { send(.init(isActive: newValue)) }
+                }
         }
     }
 
     private func commitAll() {
         commitConstant()
-        commitPriority()
+        if !android { commitPriority() }
     }
 
     private func commitConstant() {
-        guard let v = Double(constantText) else { return }
+        guard constantText != Self.format(constraint.constant), let v = Double(constantText), v.isFinite else { return }
         send(.init(constant: v))
     }
 
     private func commitPriority() {
-        guard let v = Float(priorityText), (1...1000).contains(v) else { return }
+        guard !android, priorityText != Self.format(Double(constraint.priority)),
+              let v = Float(priorityText), (1...1000).contains(v) else { return }
         send(.init(priority: v))
     }
 

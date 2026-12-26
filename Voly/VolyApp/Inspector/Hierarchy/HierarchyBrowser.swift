@@ -1,16 +1,35 @@
 import SwiftUI
 import VolyModels
+import VolyHost
+import VolyProtocol
 
 struct HierarchyBrowser: View {
     @Bindable var session: InspectorSession
     @Bindable var measurement: MeasurementPane
     @State private var searchText = ""
+    @State private var readingSwiftUI = false
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            SearchField(text: $searchText)
-                .padding(.horizontal, VolyTheme.gutter)
-                .padding(.vertical, 8)
+            HStack(spacing: 6) {
+                SearchField(text: $searchText)
+                if !session.isActiveAgentAndroid, session.state.activePeerID != nil {
+                    Button {
+                        Task { await readSwiftUI() }
+                    } label: {
+                        Label(readingSwiftUI ? "Reading…" : "SwiftUI", systemImage: "accessibility")
+                    }
+                    .buttonStyle(VolyTextButtonStyle())
+                    .disabled(readingSwiftUI)
+                    .help("Enable simulator application accessibility and load selectable SwiftUI elements")
+                }
+            }
+            .padding(.horizontal, VolyTheme.gutter)
+            .padding(.vertical, 8)
             if let snapshot = session.state.hierarchy {
                 ScrollViewReader { proxy in
                     List(selection: Binding(
@@ -21,20 +40,33 @@ struct HierarchyBrowser: View {
                             }
                         }
                     )) {
-                        ForEach(snapshot.scenes) { scene in
-                            Section(header: Text(sceneTitle(scene))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(VolyTheme.dim)) {
-                                ForEach(scene.windowsInline) { window in
-                                    NodeRow(node: window, searchText: searchText, session: session, measurement: measurement)
+                        if isSearching {
+                            let matches = snapshot.matchingNodes(searchText)
+                            Section(matches.isEmpty ? "No matching views" : "Matches (\(matches.count))") {
+                                ForEach(matches) { match in
+                                    NodeRow(node: match, isSearchResult: true, session: session, measurement: measurement)
                                 }
                                 .listRowSeparator(.hidden)
+                            }
+                        } else {
+                            ForEach(snapshot.scenes) { scene in
+                                Section(header: Text(sceneTitle(scene))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(VolyTheme.dim)) {
+                                    ForEach(scene.windowsInline) { window in
+                                        NodeRow(node: window, session: session, measurement: measurement)
+                                    }
+                                    .listRowSeparator(.hidden)
+                                }
                             }
                         }
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                     .environment(\.defaultMinListRowHeight, 22)
+                    .onChange(of: isSearching) { _, searching in
+                        if !searching { revealSelection(id: session.state.selectedViewID, proxy: proxy) }
+                    }
                     .onChange(of: session.state.selectedViewID) { _, newID in
                         revealSelection(id: newID, proxy: proxy)
                     }
@@ -54,9 +86,39 @@ struct HierarchyBrowser: View {
             }
         }
         .focusable()
+        .onChange(of: session.state.activePeerID) { _, _ in
+            if searchText == "SwiftUI." { searchText = "" }
+        }
         .onKeyPress(.escape) {
             measurement.pinnedID = nil
             return .handled
+        }
+    }
+
+    private func readSwiftUI() async {
+        guard let peer = session.state.activePeerID, !readingSwiftUI else { return }
+        readingSwiftUI = true
+        defer { readingSwiftUI = false }
+        do {
+            // Opt in to the simulator-wide accessibility setting on demand.
+            // The following hierarchy read supplies the actual elements.
+            _ = try await session.send(.describeScreen(ScreenDescriptionRequest(
+                maxDepth: 0, checkLayout: false, includeAccessibility: true)), toPeer: peer)
+            guard session.state.activePeerID == peer else { return }
+            await session.refreshHierarchy()
+            guard session.state.activePeerID == peer else { return }
+            let matches = session.state.hierarchy?.matchingNodes("SwiftUI.") ?? []
+            let elements = matches.filter { $0.moduleName == "SwiftUI" && $0.className.hasPrefix("SwiftUI.") }
+            if elements.isEmpty {
+                session.state.actionStatus = ActionStatus(
+                    message: "No SwiftUI accessibility elements found on this screen.", isError: false)
+            } else {
+                session.state.actionStatus = nil
+                if !isSearching { searchText = "SwiftUI." }
+            }
+        } catch {
+            guard session.state.activePeerID == peer else { return }
+            session.state.actionStatus = ActionStatus(message: error.localizedDescription, isError: true)
         }
     }
 
@@ -83,7 +145,7 @@ struct HierarchyBrowser: View {
 
 private struct NodeRow: View {
     let node: ViewNode
-    let searchText: String
+    var isSearchResult = false
     @Bindable var session: InspectorSession
     @Bindable var measurement: MeasurementPane
 
@@ -92,7 +154,7 @@ private struct NodeRow: View {
         // registers NodeRow as an observer; without this, mutating
         // expandedNodeIDs programmatically doesn't re-render the DisclosureGroup.
         let isExpanded = session.state.expandedNodeIDs.contains(node.id)
-        let hasChildren = !node.childIDs.isEmpty
+        let hasChildren = !isSearchResult && !node.childIDs.isEmpty
         // Drawn by us rather than left to the list: the panel is usually
         // not the key window (the Simulator is), and the selection must
         // stay obvious then.
@@ -114,8 +176,8 @@ private struct NodeRow: View {
                 }
             )) {
                 if let children = node.childrenInline {
-                    ForEach(filtered(children)) { child in
-                        NodeRow(node: child, searchText: searchText, session: session, measurement: measurement)
+                    ForEach(children) { child in
+                        NodeRow(node: child, session: session, measurement: measurement)
                     }
                 } else {
                     Label("Loading…", systemImage: "hourglass")
@@ -154,18 +216,6 @@ private struct NodeRow: View {
             )
     }
 
-    private func filtered(_ nodes: [ViewNode]) -> [ViewNode] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return nodes }
-        return nodes.filter { matches($0, q: q) }
-    }
-
-    private func matches(_ node: ViewNode, q: String) -> Bool {
-        if node.className.lowercased().contains(q) { return true }
-        if node.accessibilityIdentifier?.lowercased().contains(q) ?? false { return true }
-        if node.label?.lowercased().contains(q) ?? false { return true }
-        return node.childrenInline?.contains(where: { matches($0, q: q) }) ?? false
-    }
 }
 
 private struct NodeLabel: View {
@@ -211,6 +261,7 @@ private struct NodeLabel: View {
     }
 
     private var iconName: String {
+        if node.className.hasPrefix("SwiftUI.") { return "accessibility" }
         switch node.className {
         case "UIWindow": return "rectangle.on.rectangle"
         case "UILabel", "Text", "TextField": return "textformat"

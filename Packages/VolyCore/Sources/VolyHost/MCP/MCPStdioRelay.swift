@@ -5,9 +5,9 @@ import Foundation
 /// per line on stdout.
 public enum MCPStdio {
     /// Serves stdin until it closes, then exits.
-    public static func serve(_ server: MCPServer) -> Never {
+    public static func serve(_ server: MCPServer, onClose: (@Sendable () async -> Void)? = nil) -> Never {
         signal(SIGPIPE, SIG_IGN)
-        let output = Output()
+        let output = Output(onClose: onClose)
         let inFlight = DispatchGroup()
         let reader = LineReader(fd: STDIN_FILENO, limit: 8 << 20)
         while let line = try? reader.next() {
@@ -20,13 +20,34 @@ public enum MCPStdio {
         }
         // The client closed stdin: let calls already running finish (one
         // may be waiting for Voly to start).
-        _ = inFlight.wait(timeout: .now() + 60)
-        exit(0)
+        _ = inFlight.wait(timeout: .now() + 180)
+        output.finish()
     }
 
     /// Replies can finish in any order; each must reach stdout whole.
     private final class Output: @unchecked Sendable {
         private let lock = NSLock()
+
+        private let onClose: (@Sendable () async -> Void)?
+
+        init(onClose: (@Sendable () async -> Void)?) { self.onClose = onClose }
+
+        func finish() -> Never {
+            lock.lock()
+            finishLocked()
+        }
+
+        private func finishLocked() -> Never {
+            if let onClose {
+                let done = DispatchSemaphore(value: 0)
+                Task.detached {
+                    await onClose()
+                    done.signal()
+                }
+                _ = done.wait(timeout: .now() + 12)
+            }
+            exit(0)
+        }
 
         func write(_ line: Data) {
             lock.lock()
@@ -34,7 +55,7 @@ public enum MCPStdio {
             var data = line
             data.append(0x0A)
             // Nobody is reading any more: nothing left to serve.
-            if (try? UnixSocket.write(data, to: STDOUT_FILENO)) == nil { exit(0) }
+            if (try? UnixSocket.write(data, to: STDOUT_FILENO)) == nil { finishLocked() }
         }
     }
 }

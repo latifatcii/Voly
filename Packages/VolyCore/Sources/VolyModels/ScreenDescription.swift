@@ -64,6 +64,8 @@ public struct ViewDescription: Codable, Sendable, Hashable, Identifiable {
     public var viewController: String?
     /// In window coordinates, in points.
     public var frame: CGRectCodable
+    /// Current rendered frame when a UIKit animation differs from the model layer.
+    public var presentationFrame: CGRectCodable?
     public var isHidden: Bool
     public var alpha: Double
     public var text: String?
@@ -172,9 +174,8 @@ public struct ViewAncestor: Codable, Sendable, Hashable {
 }
 
 public struct AccessibilityElementDescription: Codable, Sendable, Hashable {
-    /// Set when the element is also a node of the view tree, as Jetpack
-    /// Compose content is: what `get_view` and the like take. A SwiftUI
-    /// element has none.
+    /// A selectable SwiftUI accessibility element or Jetpack Compose node.
+    /// Older agents and elements without a corresponding node omit this.
     public let id: ObjectID?
     public let label: String?
     public let value: String?
@@ -233,5 +234,61 @@ public struct ScreenDescription: Codable, Sendable, Hashable {
         self.ancestors = ancestors
         self.viewCount = viewCount
         self.isTruncated = isTruncated
+    }
+}
+
+/// A tap probe does not dispatch an event. The iOS agent can ask UIKit for
+/// the hit view, while the Android host can only compare snapshot frames.
+public struct TapDiagnosis: Codable, Sendable, Equatable {
+    public enum Method: String, Codable, Sendable {
+        case uiKit, accessibilityHost, androidGeometry
+    }
+
+    public struct Sample: Codable, Sendable, Equatable {
+        public let position: String
+        public let point: CGPointCodable
+        public let candidateID: ObjectID?
+        public let candidateClass: String?
+        /// The hit was the selected view or one of its descendants.
+        public let insideTarget: Bool
+
+        public init(position: String, point: CGPoint, candidateID: ObjectID?, candidateClass: String?, insideTarget: Bool) {
+            self.position = position
+            self.point = CGPointCodable(point)
+            self.candidateID = candidateID
+            self.candidateClass = candidateClass
+            self.insideTarget = insideTarget
+        }
+    }
+
+    public let viewID: ObjectID
+    public let method: Method
+    public let findings: [String]
+    public let samples: [Sample]
+
+    public init(viewID: ObjectID, method: Method, findings: [String], samples: [Sample]) {
+        self.viewID = viewID
+        self.method = method
+        self.findings = findings
+        self.samples = samples
+    }
+
+    /// Corners are inset to avoid borders and rounded corners.
+    public static func probes(in rect: CGRect) -> [(String, CGPoint)] {
+        guard rect.width > 0, rect.height > 0, rect.isFiniteForProbing else { return [] }
+        let x = rect.width * 0.18, y = rect.height * 0.18
+        return [
+            ("center", CGPoint(x: rect.midX, y: rect.midY)),
+            ("top left", CGPoint(x: rect.minX + x, y: rect.minY + y)),
+            ("top right", CGPoint(x: rect.maxX - x, y: rect.minY + y)),
+            ("bottom left", CGPoint(x: rect.minX + x, y: rect.maxY - y)),
+            ("bottom right", CGPoint(x: rect.maxX - x, y: rect.maxY - y)),
+        ]
+    }
+}
+
+private extension CGRect {
+    var isFiniteForProbing: Bool {
+        !isNull && !isInfinite && minX.isFinite && maxX.isFinite && minY.isFinite && maxY.isFinite
     }
 }

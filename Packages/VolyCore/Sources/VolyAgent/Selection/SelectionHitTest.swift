@@ -43,6 +43,15 @@ public enum SelectionHitTest {
         for w in candidates {
             let local = w.convert(point, from: nil)
             if let found = deepest(in: w, at: local) {
+                // A hosting view can draw an entire screen. Among overlapping
+                // AX frames prefer the most specific one at the picked point.
+                if registry.includesSwiftUI, ScreenDescriber.drawsItsOwnContent(found),
+                   let elements = ScreenDescriber(registry: registry).accessibilityElements(of: found),
+                   let hit = elements.filter({ $0.frame.cg.contains(local) }).min(by: {
+                       $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+                   }), let id = hit.id {
+                    return id
+                }
                 return registry.id(for: found)
             }
         }

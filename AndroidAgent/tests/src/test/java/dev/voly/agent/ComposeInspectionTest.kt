@@ -2,11 +2,14 @@ package dev.voly.agent
 
 import android.os.Looper
 import android.os.SystemClock
+import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -478,6 +481,45 @@ class ComposeInspectionTest {
     }
 
     @Test
+    fun passwordWidgetsHideTextAndMirroredValuesInEveryInspection() {
+        val registry = ObjectRegistry()
+        val properties = Properties(registry)
+        val field = EditText(activity)
+        activity.setContentView(field)
+        idle()
+        val id = registry.idFor(field)
+        val request = JSONObject().put("rootID", id)
+        for (type in listOf(
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD,
+            InputType.TYPE_CLASS_TEXT,
+        )) {
+            field.inputType = type
+            if (type == InputType.TYPE_CLASS_TEXT) field.transformationMethod = PasswordTransformationMethod.getInstance()
+            field.setText("746291")
+            field.hint = field.text
+            field.contentDescription = field.text
+            val bag = properties.bag(id).toString()
+            assertTrue(bag.contains("secure text"))
+            assertFalse(bag.contains("746291"))
+            val screen = ScreenDescriber(registry).describe(request, null).toString()
+            assertTrue(screen.contains("secure text"))
+            assertFalse(screen.contains("746291"))
+            try {
+                properties.apply(JSONObject().put("objectID", id).put("scope", "custom")
+                    .put("change", JSONObject().put("property", "text").put("value", Json.prop("other"))))
+                throw AssertionError("modified a password")
+            } catch (_: AgentError) {
+                assertEquals("746291", field.text.toString())
+            }
+        }
+        field.transformationMethod = null
+        assertTrue(properties.bag(id).toString().contains("746291"))
+    }
+
+    @Test
     fun whatIsTypedIntoAPasswordFieldStaysInTheApp() {
         // Marked as a password and nothing more: Compose hands out the text as it was typed.
         show {
@@ -498,6 +540,7 @@ class ComposeInspectionTest {
         assertTrue(bag, bag.contains("secure text, 7 characters"))
         val described = send(dispatcher, """{"describeScreen":{"_0":{"rootID":$id,"maxDepth":0}}}""").toString()
         assertFalse("its description: $described", described.contains("hunter2"))
+        assertTrue(described.contains("secure"))
     }
 
     @Test

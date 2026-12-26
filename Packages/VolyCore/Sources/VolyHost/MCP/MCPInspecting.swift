@@ -93,6 +93,8 @@ public enum MCPAccess: Sendable, Equatable {
 /// top of its inspector session; faked in tests.
 public protocol MCPInspecting: Sendable {
     var access: MCPAccess { get async }
+    var temporaryWriteTarget: String? { get async }
+    var showsPreferenceValues: Bool { get async }
     /// The apps known right now, without looking for new ones.
     func apps() async -> [MCPApp]
     /// Look again for simulators and apps, then report both.
@@ -110,6 +112,8 @@ public protocol MCPInspecting: Sendable {
     func relaunch(bundleIdentifier: String, simulatorUDID: String) async throws
     /// A tool was called — for the "an agent is looking" indicator.
     func noteToolCall(_ name: String) async
+    /// Only a front end that can show the user the exact proposed change may approve it.
+    func confirmSourcePatch(_ patch: LiveSourcePatch) async throws
     /// PNG of the whole display an app is shown on, for the platforms Voly
     /// captures itself (Android, through adb). Nil means "not mine": the
     /// caller falls back to the simulator capture.
@@ -117,5 +121,10 @@ public protocol MCPInspecting: Sendable {
 }
 
 public extension MCPInspecting {
+    func confirmSourcePatch(_ patch: LiveSourcePatch) async throws {
+        throw InspectorError.unavailable("Open Voly.app to review and approve this source change.")
+    }
+    var temporaryWriteTarget: String? { get async { nil } }
+    var showsPreferenceValues: Bool { get async { true } }
     func captureDisplay(of app: MCPApp) async throws -> Data? { nil }
 }

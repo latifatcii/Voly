@@ -47,10 +47,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        if !scripted {
-            FirstRunAccessibilityPrompt.runIfNeeded()
-        }
-
         let session = InspectorSession()
         self.session = session
         coordinator = AppCoordinator(session: session)

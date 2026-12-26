@@ -1,6 +1,7 @@
 #if os(macOS)
 import CryptoKit
 import Foundation
+import Security
 
 /// Replaces an installed copy of the app with the one in a downloaded disk
 /// image, after checking that the download is the file the release named
@@ -50,12 +51,63 @@ public struct UpdateInstaller: Sendable {
     public init(shell: any ShellExecutor = SystemShellExecutor()) {
         self.shell = shell
         signatureProblem = { app in
-            let result = try? await shell.run(
-                executable: URL(fileURLWithPath: "/usr/bin/codesign"),
-                arguments: ["--verify", "--deep", "--strict", app.path], environment: nil)
-            guard let result else { return "codesign could not be run." }
-            return result.exitCode == 0 ? nil : String(decoding: result.stderr, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            await Self.signatureProblem(for: app, shell: shell, requirement: Self.runningSignerRequirement)
+        }
+    }
+
+    /// Read the running process, never a team ID supplied by a downloaded bundle or release.
+    /// Only an explicitly ad-hoc build may accept another ad-hoc build.
+    static func runningSignerRequirement() throws -> String? {
+        var running: SecCode?
+        var disk: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf([], &running) == errSecSuccess, let running,
+              SecCodeCheckValidity(running, [], nil) == errSecSuccess,
+              SecCodeCopyStaticCode(running, [], &disk) == errSecSuccess, let disk,
+              SecCodeCopySigningInformation(disk, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let fields = info as? [String: Any],
+              let flags = fields[kSecCodeInfoFlags as String] as? UInt32 else {
+            throw Failure.signatureInvalid("Could not establish the running app's signing identity.")
+        }
+        if SecCodeSignatureFlags(rawValue: flags).contains(.adhoc) { return nil }
+        return try developerIDRequirement(team: fields[kSecCodeInfoTeamIdentifier as String] as? String,
+                                          identifier: fields[kSecCodeInfoIdentifier as String] as? String)
+    }
+
+    /// Developer ID Application policy, as documented in Apple TN3127. Bind both
+    /// the signed identifier and the team, allowing certificate renewal.
+    static func developerIDRequirement(team: String?, identifier: String?) throws -> String {
+        guard let team, team.range(of: #"\A[A-Z0-9]{10}\z"#, options: .regularExpression) != nil,
+              let identifier, identifier.range(of: #"\A[A-Za-z0-9.-]+\z"#, options: .regularExpression) != nil else {
+            throw Failure.signatureInvalid("The running app lacks a valid team or signing identifier.")
+        }
+        return """
+            anchor apple generic and identifier "\(identifier)" \
+            and certificate 1[field.1.2.840.113635.100.6.2.6] \
+            and certificate leaf[field.1.2.840.113635.100.6.1.13] \
+            and certificate leaf[subject.OU] = "\(team)"
+            """
+    }
+
+    static func signatureProblem(
+        for app: URL, shell: any ShellExecutor, requirement: @Sendable () throws -> String?
+    ) async -> String? {
+        let codesign = URL(fileURLWithPath: "/usr/bin/codesign")
+        do {
+            let result = try await shell.run(
+                executable: codesign,
+                arguments: ["--verify", "--deep", "--strict", "--all-architectures", app.path], environment: nil)
+            guard result.exitCode == 0 else {
+                return String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            // Check the top-level identity separately. Nested code may have different identifiers.
+            guard let policy = try requirement() else { return nil }
+            let identity = try await shell.run(
+                executable: codesign,
+                arguments: ["--verify", "--strict", "--all-architectures", "-R=\(policy)", app.path], environment: nil)
+            return identity.exitCode == 0 ? nil : "Expected a Developer ID Application signature from the same team."
+        } catch {
+            return error.localizedDescription
         }
     }
 

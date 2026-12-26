@@ -141,6 +141,45 @@ check "truncated text" "$PROBLEMS" "truncated"
 check "zero size" "$PROBLEMS" "zeroSize"
 check "off screen" "$PROBLEMS" "offscreen"
 
+echo "== live Android audit and saved rules"
+AUDIT="$("$VOLYCTL" check --android "$SERIAL" --app "$PACKAGE" --agent-dir "$AGENT_DIR" --format json)"
+check "structured audit on the current activity" "$AUDIT" "problems_truncated_single"
+CONFIG="$(mktemp)"
+echo '{"checks":[{"id":"problems_truncated_single","rule":"noTruncation"}]}' > "$CONFIG"
+RESULT=0
+JUNIT="$("$VOLYCTL" check --android "$SERIAL" --app "$PACKAGE" --agent-dir "$AGENT_DIR" --format junit --config "$CONFIG")" || RESULT=$?
+rm -f "$CONFIG"
+check "a saved text rule fails on this screen" "$RESULT" "^2$"
+check "JUnit identifies the failed rule" "$JUNIT" "<failure"
+
+echo "== Android MCP checks through the CLI"
+python3 - "$VOLYCTL" "$SERIAL" "$AGENT_DIR" "$PACKAGE" <<'PYTHON'
+import json, subprocess, sys
+cli, serial, directory, package = sys.argv[1:]
+with subprocess.Popen([cli, "android", "mcp-direct", serial, "--agent-dir", directory],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
+    def call(name, **args):
+        request = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name=name, arguments=dict(app=package, **args)))
+        print(json.dumps(request), file=server.stdin, flush=True)
+        response = json.loads(server.stdout.readline())
+        result = response.get("result", {})
+        assert not result.get("isError") and "structuredContent" in result, (name, str(response)[:800])
+        print("ok   Android " + name)
+        return result["structuredContent"]
+
+    label = call("wait_for_view", accessibility_id="problems_truncated_single", timeout_ms=12000)["view"]
+    config = call("make_check", view=label, rule="noTruncation")
+    assert call("verify_fix", config=config)["violations"] == 1
+    assert call("diagnose_tap", view=label)["method"] == "androidGeometry"
+    assert call("explain_layout", view=label)["unit"] == "dp"
+    assert call("smart_screenshot", mask_ids=[label])["masked"] > 0
+    key = call("snapshot_screen")["snapshot"]
+    assert call("diff_screen", snapshot=key)["matched"] > 0
+    server.stdin.close()
+    assert server.wait(timeout=15) == 0
+PYTHON
+
 echo "== a card keeps its shape when it is recolored"
 view_id() { # view_id <screen description json> <android:id>
   python3 -c '

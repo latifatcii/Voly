@@ -54,12 +54,16 @@ final class ComposeSemantics {
     private static void collect(Object node, int[] origin, List<JSONObject> result, int depth,
                                 ComposeTree.Content content, ObjectRegistry registry) {
         if (node == null || depth > 60 || result.size() >= MAX_ELEMENTS) return;
-        JSONObject element = describe(node, origin);
+        ComposeTree.Item item = content.byId.get(Reflect.getInt(node, "getId", -1));
+        JSONObject element = describe(node, origin, item != null && item.secure);
         if (element != null) {
             // A node semantics makes up for a role or a description is not in the tree, and has no id.
-            ComposeTree.Item item = content.byId.get(Reflect.getInt(node, "getId", -1));
             if (item != null) Json.put(element, "id", registry.idFor(item.ref));
             result.add(element);
+            JSONArray traits = element.optJSONArray("traits");
+            for (int i = 0; traits != null && i < traits.length(); i++) {
+                if ("secure".equals(traits.optString(i))) return;
+            }
         }
         Object children = Reflect.call(node, "getChildren");
         if (children instanceof List) {
@@ -67,13 +71,13 @@ final class ComposeSemantics {
         }
     }
 
-    private static JSONObject describe(Object node, int[] origin) {
+    private static JSONObject describe(Object node, int[] origin, boolean password) {
         Object config = Reflect.call(node, "getConfig");
         if (!(config instanceof Iterable)) return null;
 
         String text = null, editable = null, description = null, role = null, tag = null, state = null;
         String toggle = null, progress = null;
-        boolean disabled = false, heading = false, password = false, clickable = false, settable = false;
+        boolean disabled = false, heading = false, clickable = false, settable = false;
         Boolean selected = null;
         for (Object item : (Iterable<?>) config) {
             if (!(item instanceof Map.Entry)) continue;
@@ -99,7 +103,10 @@ final class ComposeSemantics {
                 default: break;
             }
         }
-        boolean isField = editable != null || settable;
+        if (password) {
+            text = description = state = toggle = progress = null;
+        }
+        boolean isField = editable != null || settable || password;
         if (text == null && editable == null && description == null && role == null && tag == null
             && toggle == null && progress == null && !isField) {
             return null;

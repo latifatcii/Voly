@@ -209,7 +209,11 @@ public final class CommandDispatcher {
         case .navigate(let action):
             return .navigationResult(navigation.perform(action))
 
+        case .diagnoseTap(let id):
+            return .tapDiagnosis(try pick.diagnoseTap(id))
+
         case .describeScreen(let request):
+            if request.includeAccessibility { registry.includesSwiftUI = true }
             if request.includeAccessibility, ScreenDescriber.enableApplicationAccessibility() {
                 try? await Task.sleep(for: .milliseconds(250))
             }
@@ -240,13 +244,13 @@ public final class CommandDispatcher {
             overlay.clearMeasurement()
             return .measureHoverResult(otherID: nil, summary: nil)
         }
-        guard let anchorView = registry.object(for: anchorID) as? UIView else {
+        guard let anchor = try? registry.target(for: anchorID) else {
             overlay.clearMeasurement()
             return .measureHoverResult(otherID: nil, summary: nil)
         }
         let otherID = SelectionHitTest.hitTest(in: scene, at: CGPoint(x: x, y: y), registry: registry)
         guard otherID != 0,
-              let otherView = registry.object(for: otherID) as? UIView
+              let other = try? registry.target(for: otherID)
         else {
             overlay.clearMeasurement()
             return .measureHoverResult(otherID: nil, summary: nil)
@@ -254,8 +258,9 @@ public final class CommandDispatcher {
 
         // Fresh window-coord frames — the whole point of routing through the
         // agent is to avoid stale snapshot frames.
-        let anchorFrame = anchorView.convert(anchorView.bounds, to: nil)
-        let otherFrame = otherView.convert(otherView.bounds, to: nil)
+        let anchorView = anchor.view, otherView = other.view
+        let anchorFrame = anchor.frame
+        let otherFrame = other.frame
         let anchorTransformed = !CATransform3DIsIdentity(anchorView.layer.transform)
         let otherTransformed = !CATransform3DIsIdentity(otherView.layer.transform)
         let sharedWindow = anchorView.window === otherView.window
@@ -299,7 +304,8 @@ public final class DefaultSourceInfoProvider: SourceInfoProvider {
     public init() {}
 
     public func info(for id: ObjectID, registry: ObjectRegistry) throws -> SourceInfo {
-        guard let object = registry.object(for: id) else {
+        let host = try registry.accessibilityNode(for: id)?.0
+        guard let object = host ?? registry.object(for: id) else {
             throw InspectorError.objectGone(id)
         }
         let full = String(reflecting: type(of: object))

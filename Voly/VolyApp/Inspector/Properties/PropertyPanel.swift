@@ -14,7 +14,10 @@ struct PropertyPanel: View {
         ScrollView {
             if let bag = session.state.propertyBag {
                 VStack(alignment: .leading, spacing: 14) {
-                    // Compose content has neither group: nothing of it can be edited.
+                    LiveHistoryPanel(session: session)
+                    TapDiagnosticSection(session: session, id: bag.objectID)
+                        .id(session.state.activePeerID)
+                    // Compose and SwiftUI nodes only expose read-only custom rows.
                     if !bag.view.isEmpty {
                         section("View", isExpanded: $viewExpanded) {
                             ForEach(bag.view.keys.sorted(), id: \.self) { key in

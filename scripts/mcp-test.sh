@@ -67,7 +67,7 @@ xcrun simctl install "$UDID" "$DERIVED/Build/Products/Debug-iphonesimulator/Samp
 xcrun simctl terminate "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
 
 echo "== the helper answers without Voly, and does not start it when told not to"
-export VOLY_SUPPORT_DIRECTORY="$SUPPORT"
+export VOLY_SUPPORT_DIRECTORY="$SUPPORT" VOLY_TEST_PROJECT_ROOT="$ROOT"
 export VOLY_MCP_NO_LAUNCH=1
 OFFLINE=$(printf '%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' \
@@ -100,7 +100,7 @@ check "the socket is private to the user" test "$(stat -f '%Lp' "$SUPPORT/mcp.so
 
 echo "== drive it over MCP"
 set +e
-python3 - "$UDID" "$BUNDLE" "$WORK" "$VOLY" --mcp <<'PYTHON'
+python3 -u - "$UDID" "$BUNDLE" "$WORK" "$VOLY" --mcp <<'PYTHON'
 import base64, json, os, re, struct, subprocess, sys, time
 
 udid, bundle, work = sys.argv[1:4]
@@ -124,6 +124,7 @@ class Result:
     def __init__(self, reply):
         result = reply.get("result", {})
         self.is_error = "error" in reply or result.get("isError", False)
+        self.data = result.get("structuredContent", {})
         parts = result.get("content", [])
         self.text = "\n".join(p["text"] for p in parts if p["type"] == "text") or json.dumps(reply.get("error", ""))
         self.images = [base64.b64decode(p["data"]) for p in parts if p["type"] == "image"]
@@ -166,7 +167,10 @@ tools = rpc("tools/list")["result"]["tools"]
 names = {tool["name"] for tool in tools}
 check("tools/list has the reading and the changing tools",
       {"list_apps", "get_screen", "get_view", "find_views", "get_selection", "screenshot",
-       "set_property", "set_constraint", "navigate", "set_language"} <= names, str(sorted(names)))
+       "set_property", "set_constraint", "navigate", "set_language", "audit_screen", "make_check", "verify_fix",
+       "snapshot_screen", "diff_screen", "wait_for_view", "record_layout", "smart_screenshot",
+       "test_localizations", "explain_layout", "diagnose_tap", "get_edit_history", "undo_changes",
+       "redo_changes", "prepare_source_change", "apply_source_change"} <= names, str(sorted(names)))
 check("every tool has a description and an object schema",
       all(tool["description"] and tool["inputSchema"]["type"] == "object" for tool in tools))
 
@@ -196,7 +200,7 @@ check("get_screen: placeholder, control value, stack settings",
 check("get_screen: filled button shows its real colors",
       re.search(r'UIButton #\d+ .*"Show Details".* color=#FFFFFF bg=#00[0-9A-F]{2}FF ', screen.text) is not None, screen.text)
 check("get_screen: view controllers are named", "vc=LocalizationDemoVC" in screen.text and "vc=UINavigationController" in screen.text)
-check("get_screen: SwiftUI text appears as an accessibility element", '~ "Hello from SwiftUI"' in screen.text, screen.text)
+check("get_screen: SwiftUI text appears as an accessibility element", re.search(r'~ #\d+ "Hello from SwiftUI"', screen.text) is not None, screen.text)
 check("get_screen: wrapper chains are folded", " › " in screen.text)
 check("get_screen: fits a model's context", len(screen.text) < 40_000, str(len(screen.text)))
 
@@ -205,6 +209,35 @@ stack = view_id(screen.text, r'UIStackView #(\d+) [^\n]*stack\(vertical')
 button = view_id(screen.text, r'UIButton #(\d+) [^\n]*id=loc\.details')
 check("ids for the label, stack and button were found", None not in (label, stack, button), f"{label} {stack} {button}")
 
+stable = call("wait_for_view", accessibility_id="loc.subtitle")
+check("wait_for_view resolves the label after layout settles", stable.data.get("view") == label, stable.text)
+cli = os.path.join(os.environ["VOLY_TEST_PROJECT_ROOT"], "Packages/VolyCore/.build/debug/volyctl")
+checked = subprocess.run([cli, "check", "--app", bundle, "--format", "json"], capture_output=True, text=True, timeout=45)
+check("live CLI audit via Voly.app", checked.returncode == 0 and "findings" in json.loads(checked.stdout), checked.stderr)
+audit = call("audit_screen")
+check("audit_screen returns structured findings", "findings" in audit.data, audit.text)
+rule = call("make_check", view=label, rule="width")
+verify = call("verify_fix", config=rule.data)
+check("save a width check and verify it by identifier", verify.data.get("passed") == 1, rule.text + verify.text)
+baseline = call("snapshot_screen")
+check("snapshot_screen remembers this process", bool(baseline.data.get("snapshot")), baseline.text)
+explanation = call("explain_layout", view=label)
+check("explain_layout provides measurements", explanation.data.get("unit") == "pt" and "frame" in explanation.data, explanation.text)
+recording = call("record_layout", view=label, duration_ms=300)
+check("record_layout returns multiple frames", len(recording.data.get("samples", [])) >= 2, recording.text)
+tap = call("diagnose_tap", view=button)
+check("diagnose_tap returns the requested view without firing the action", tap.data.get("viewID") == button, tap.text)
+swiftui = view_id(screen.text, r'~ #(\d+) "Hello from SwiftUI"')
+if swiftui is not None:
+    ax = call("get_view", view=swiftui, source=False)
+    check("SwiftUI element remains readable by its id", not ax.is_error and "Hello from SwiftUI" in ax.text, ax.text)
+    check("SwiftUI element is selectable", not call("select_view", view=swiftui).is_error)
+    crop = call("screenshot", view=swiftui)
+    check("SwiftUI element has a crop", len(crop.images) == 1, crop.text)
+    check("SwiftUI element stays read-only", call("set_property", view=swiftui, property="alpha", value=0.5).is_error)
+export = call("smart_screenshot", mask_ids=[label])
+check("offline HTML contains baked-in masks", export.data.get("masked", 0) > 0 and
+      "data:image/png;base64," in export.data.get("html", "") and "Welcome to Voly" not in export.data["html"], export.text)
 subtree = call("get_screen", root=stack, max_depth=1)
 check("get_screen root=: only that subtree, with where it sits",
       subtree.text.count("UILabel #") == 5 and "Inside:" in subtree.text and "UITabBarButton" not in subtree.text, subtree.text)
@@ -256,6 +289,18 @@ frame = lambda text: re.search(rf"UILabel #{label} ([\d.]+),([\d.]+)", text).gro
 check("set_constraint: the view moved by the new constant",
       not moved.is_error and abs(float(frame(after)[1]) - float(frame(before)[1]) - 26) < 1, moved.text + "\n" + before + "\n" + after)
 
+delta = call("diff_screen", snapshot=baseline.data.get("snapshot", ""))
+check("diff_screen sees the new layout", any("loc.subtitle" in row for row in delta.data.get("changes", [])), delta.text)
+history = call("get_edit_history")
+edit = history.data.get("nextUndo")
+check("history includes the constraint edit", bool(edit), history.text)
+proposal = call("prepare_source_change", edit_id=edit)
+check("source handoff includes the observed edit", not proposal.is_error and bool(proposal.text), proposal.text)
+undo = call("undo_changes", edit_id=edit)
+check("undo restores the original frame", not undo.is_error and frame(call("get_screen", root=label).text) == frame(before), undo.text)
+redo = call("redo_changes", edit_id=edit)
+check("redo restores the new frame", not redo.is_error and frame(call("get_screen", root=label).text) == frame(after), redo.text)
+
 state = call("get_app_state")
 check("get_app_state: navigation and languages",
       "Top view controller: LocalizationDemoVC" in state.text and "fr (French)" in state.text, state.text)
@@ -263,6 +308,11 @@ french = call("set_language", language="fr")
 check("set_language: switched", not french.is_error and "fr (set through Voly)" in french.text, french.text)
 check("set_language: on-screen text follows", "Bienvenue" in call("find_views", accessibility_id="loc.greeting").text)
 call("set_language", language="system")
+
+sweep = call("test_localizations", languages=["fr"], rtl=True, screenshots=True)
+check("language checks restore settings and include optional previews", sweep.data.get("restored") and
+      len(sweep.images) == 1 and sweep.data["results"][0]["direction"] == "RTL", sweep.text)
+check("original language restored on screen", "Welcome" in call("find_views", accessibility_id="loc.greeting").text)
 
 popped = call("navigate", action="pop")
 check("navigate: refuses with the reason when there is nothing to pop", popped.is_error and "root" in popped.text, popped.text)

@@ -12,6 +12,8 @@ import VolyProtocol
 private final class FakeInspector: MCPInspecting, @unchecked Sendable {
     private let lock = NSLock()
     var accessLevel = MCPAccess.full
+    var temporaryWriteTarget: String?
+    var showsPreferenceValues = true
     var appList: [MCPApp] = [FakeInspector.shop]
     var simulators: [MCPSimulator] = [FakeInspector.phone]
     var selected: (appID: String, viewID: ObjectID)?
@@ -190,7 +192,8 @@ final class MCPToolboxTests: XCTestCase {
     func test_every_reading_tool_is_marked_as_such() {
         let changing = Set(MCPToolbox.definitions.filter(\.changesApp).map(\.name))
         XCTAssertEqual(changing, ["set_property", "set_constraint", "navigate", "set_language", "open_url",
-                                  "set_user_default", "relaunch_app"])
+                                  "set_user_default", "relaunch_app", "test_localizations",
+                                  "apply_source_change", "undo_changes", "redo_changes"])
         XCTAssertEqual(Set(MCPToolbox.definitions.map(\.name)).count, MCPToolbox.definitions.count)
     }
 
@@ -691,5 +694,231 @@ final class MCPToolboxTests: XCTestCase {
         XCTAssertEqual(MCPToolbox.color(hex: "#00000000"), CGColorCodable(red: 0, green: 0, blue: 0, alpha: 0))
         XCTAssertNil(MCPToolbox.color(hex: "red"))
         XCTAssertNil(MCPToolbox.color(hex: "#12345"))
+    }
+}
+
+extension MCPToolboxTests {
+    func test_missing_value_must_not_delete_a_default() async throws {
+        let result = try await call("set_user_default", ["key": "demo.mode"])
+        XCTAssertTrue(result.isError && inspector.sent.isEmpty, "Unexpected result: \(result.text) • \(inspector.sent)")
+    }
+
+    func test_duplicate_bundle_must_not_pick_first_for_write() async throws {
+        let another = MCPApp(id: "peer-second", name: "Shop", bundleIdentifier: "com.example.shop",
+                             pid: 101, simulatorUDID: "SIM-2", simulatorName: "iPhone 17", isShownInVoly: false)
+        inspector.appList = [FakeInspector.shop, another]
+        let result = try await call("set_user_default", ["app": "com.example.shop", "key": "demo.mode", "value": true])
+        XCTAssertTrue(result.isError && inspector.sent.isEmpty, "Unexpected result: \(result.text) • \(inspector.sent)")
+    }
+
+    func test_explicit_null_and_specific_target_still_work() async throws {
+        let another = MCPApp(id: "peer-second", name: "Shop", bundleIdentifier: "com.example.shop",
+                             pid: 101, simulatorUDID: "SIM-2", simulatorName: "iPhone 17", isShownInVoly: false)
+        inspector.appList = [FakeInspector.shop, another]
+        let result = try await call("set_user_default", ["app": "peer-second", "key": "demo.mode", "value": nil])
+        XCTAssertFalse(result.isError)
+        XCTAssertEqual(inspector.sent.map(\.appID), ["peer-second"])
+        guard case .userDefaultsDelete(_, "demo.mode")? = inspector.sent.first?.command else { return XCTFail(result.text) }
+    }
+
+    func test_ambiguous_names_and_pids_require_a_handle_even_when_one_app_is_shown() async throws {
+        let shown = MCPApp(id: "peer-second", name: "Shop", bundleIdentifier: "com.example.shop",
+                           pid: 100, simulatorUDID: "SIM-2", simulatorName: "iPhone 16", isShownInVoly: true)
+        inspector.appList = [FakeInspector.shop, shown]
+        for app: JSONValue in ["Shop", "com.example.shop", 100] {
+            let result = try await call("set_user_default", ["app": app, "key": "demo.mode", "value": true])
+            XCTAssertTrue(result.isError)
+            XCTAssertTrue(result.text.contains("handle=peer-shop") && result.text.contains("handle=peer-second"), result.text)
+        }
+        XCTAssertTrue(inspector.sent.isEmpty)
+        let listed = try await call("list_apps").text
+        XCTAssertTrue(listed.contains("handle=peer-shop") && listed.contains("handle=peer-second"), listed)
+    }
+
+    func test_invalid_explicit_targets_cannot_fall_back_to_the_default() async throws {
+        let write = try await call("set_user_default", ["app": false, "key": "demo.mode", "value": nil])
+        XCTAssertTrue(write.isError && inspector.sent.isEmpty)
+        let relaunch = try await call("relaunch_app", ["bundle_id": "com.example.shop", "simulator": false])
+        XCTAssertTrue(relaunch.isError && inspector.relaunches.isEmpty)
+    }
+
+    func test_relaunch_needs_a_unique_device_including_apps_without_agents() async throws {
+        let second = MCPSimulator(
+            udid: "SIM-2", name: "iPhone 16", runtime: "iOS 18.3", integration: "active",
+            isIntegrationActive: true, appsWithoutAgent: ["com.example.shop"]
+        )
+        inspector.simulators = [FakeInspector.phone, second]
+        let implicit = try await call("relaunch_app", ["bundle_id": "com.example.shop"])
+        XCTAssertTrue(implicit.isError && implicit.text.contains("SIM-1") && implicit.text.contains("SIM-2"), implicit.text)
+        let byName = try await call("relaunch_app", ["bundle_id": "com.example.shop", "simulator": "iPhone 16"])
+        XCTAssertTrue(byName.isError && inspector.relaunches.isEmpty)
+        let byUDID = try await call("relaunch_app", ["bundle_id": "com.example.shop", "simulator": "SIM-1"])
+        XCTAssertFalse(byUDID.isError, byUDID.text)
+        XCTAssertEqual(inspector.relaunches.map(\.1), ["SIM-1"])
+    }
+}
+
+extension MCPToolboxTests {
+    func test_scoped_permission_does_not_leak_across_peers_or_expose_preferences() async throws {
+        inspector.appList = [FakeInspector.shop, FakeInspector.notes]
+        inspector.accessLevel = .readOnly
+        inspector.temporaryWriteTarget = FakeInspector.shop.id
+        inspector.showsPreferenceValues = false
+        inspector.answer = { command, _ in
+            if case .userDefaultsList = command {
+                return .userDefaults([.init(suite: "standard", key: "profile", type: .string, value: .string("private-value"))])
+            }
+            return .ack
+        }
+        let denied = try await call("set_user_default", ["app": "peer-notes", "key": "cart", "value": "001"])
+        let allowed = try await call("set_user_default", ["app": "peer-shop", "key": "cart", "value": "001"])
+        let list = try await call("get_user_defaults", ["app": "peer-shop"])
+        XCTAssertTrue(denied.isError)
+        XCTAssertFalse(allowed.isError, allowed.text)
+        XCTAssertEqual(inspector.sent.map(\.appID), ["peer-shop", "peer-shop"])
+        XCTAssertTrue(list.text.contains("profile"))
+        XCTAssertFalse(list.text.contains("private-value"))
+        inspector.temporaryWriteTarget = nil
+        let revoked = try await call("set_user_default", ["app": "peer-shop", "key": "cart", "value": nil])
+        XCTAssertTrue(revoked.isError)
+        XCTAssertEqual(inspector.sent.count, 2)
+    }
+
+    func test_snapshots_pair_unique_identifiers_across_processes_and_expire() async throws {
+        let tools = toolbox()
+        inspector.appList = [FakeInspector.shop, FakeInspector.notes]
+        inspector.answer = { _, app in
+            if app == "peer-shop" { return .screenDescription(Self.cartScreen()) }
+            let title = Self.node(903, "UILabel", (4, 100, 160, 40)) {
+                $0.accessibilityIdentifier = "cart.title"
+                $0.text = "Do not retain this"
+                $0.font = "System Bold 18"
+            }
+            return .screenDescription(Self.cartScreen(roots: [title]))
+        }
+        let result = await tools.call("snapshot_screen", arguments: ["app": "peer-shop"])
+        let id = try XCTUnwrap(result?.structuredContent?["snapshot"])
+        let diff = await tools.call("diff_screen", arguments: ["app": "peer-notes", "snapshot": id])
+        XCTAssertEqual(diff?.json["structuredContent"]?["matched"], 1)
+        XCTAssertEqual(diff?.structuredContent?["partial"], true)
+        let text = try XCTUnwrap(diff?.text)
+        XCTAssertTrue(text.contains("cart.title") && text.contains("font") && text.contains("text changed"), text)
+        XCTAssertFalse(text.contains("Do not retain"))
+        for _ in 0..<16 { _ = await tools.call("snapshot_screen", arguments: ["app": "peer-notes"]) }
+        let expired = await tools.call("diff_screen", arguments: ["app": "peer-notes", "snapshot": id])
+        XCTAssertEqual(expired?.isError, true)
+    }
+
+    func test_wait_requires_a_single_stable_match_and_record_collects_frames() async throws {
+        inspector.answer = { _, _ in .screenDescription(Self.cartScreen()) }
+        let stable = try await call("wait_for_view", ["accessibility_id": "cart.title"])
+        XCTAssertEqual(stable.structuredContent?["view"], 3)
+        XCTAssertGreaterThanOrEqual(describeRequests().count, 2)
+        let bad = try await call("wait_for_view", ["text": "not on screen", "timeout_ms": 250])
+        XCTAssertTrue(bad.isError && bad.text.contains("Last count: 0"), bad.text)
+        let record = try await call("record_layout", ["view": 1, "duration_ms": 250])
+        let frames = try XCTUnwrap(record.structuredContent?["samples"]?.arrayValue)
+        XCTAssertGreaterThanOrEqual(frames.count, 2)
+        XCTAssertEqual(frames.first?["visible"]?["height"]?.intValue, 852)
+        XCTAssertGreaterThanOrEqual(frames.last?["ms"]?.intValue ?? 0, 240)
+    }
+
+    func test_language_test_restores_on_failure_and_releases_the_app() async throws {
+        actor ScreenReads {
+            var count = 0
+            func next() -> Int { count += 1; return count }
+        }
+        let screens = ScreenReads()
+        inspector.answer = { command, _ in
+            if case .describeScreen = command {
+                guard await screens.next() == 1 else { throw InspectorError.unavailable("Screen lost") }
+                return .screenDescription(Self.cartScreen())
+            }
+            var language: String? = nil
+            var mode: LayoutDirectionMode = .system
+            if case .setLocalizationOverride(let request) = command {
+                language = request.language
+                mode = request.layoutDirectionMode
+            }
+            return .localization(LocalizationState(
+                available: [LocalizationLanguage(code: "ar", displayName: "Arabic", isRightToLeft: true)],
+                developmentLanguage: "en", systemLanguage: "en", activeOverride: language, layoutDirectionMode: mode,
+                isLayoutRightToLeft: language == "ar", interceptedLookups: [], lastRefresh: nil))
+        }
+        let tools = toolbox()
+        let result = await tools.call("test_localizations", arguments: ["languages": ["ar"]])
+        XCTAssertEqual(result?.isError, true)
+        let requests = inspector.sent.compactMap { entry -> LocalizationOverrideRequest? in
+            guard case .setLocalizationOverride(let request) = entry.command else { return nil }
+            return request
+        }
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first?.language, "ar")
+        XCTAssertNil(requests.last?.language)
+        XCTAssertEqual(requests.last?.layoutDirectionMode, .system)
+        let normal = await tools.call("set_language", arguments: ["language": "system"])
+        XCTAssertEqual(normal?.isError, false)
+    }
+
+    func test_smart_screenshot_replaces_pixels_and_rejects_unknown_masks() async throws {
+        let png = Self.png(width: 393, height: 852)
+        inspector.answer = { command, _ in
+            if case .captureScreenshot = command {
+                return .screenshot(ScreenshotImage(png: png, pixelWidth: 393, pixelHeight: 852, scale: 1, orientation: .portrait))
+            }
+            return .screenDescription(Self.cartScreen())
+        }
+        let result = try await call("smart_screenshot")
+        let html = try XCTUnwrap(result.structuredContent?["html"]?.stringValue, result.text)
+        XCTAssertFalse(html.contains(png.base64EncodedString()))
+        XCTAssertFalse(html.contains("Your cart"))
+        let encoded = try XCTUnwrap(html.components(separatedBy: "data:image/png;base64,").last?.split(separator: "\"").first)
+        let bytes = try XCTUnwrap(Data(base64Encoded: String(encoded)))
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(bytes as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 393, height: 852, bitsPerComponent: 8, bytesPerRow: 393*4,
+                                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let pixel = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+        XCTAssertLessThan(pixel[(110 * 393 + 50) * 4 + 2], 128)
+        XCTAssertGreaterThan(pixel[(210 * 393 + 50) * 4 + 2], 180)
+        let invalid = try await call("smart_screenshot", ["mask_ids": [98765]])
+        XCTAssertTrue(invalid.isError)
+    }
+}
+
+extension MCPToolboxTests {
+    func test_language_matrix_restores_each_process_and_requires_explicit_handles() async throws {
+        inspector.appList = [FakeInspector.shop, FakeInspector.notes]
+        inspector.answer = { command, _ in
+            if case .describeScreen = command { return .screenDescription(Self.cartScreen()) }
+            var language: String?
+            var direction: LayoutDirectionMode = .system
+            if case .setLocalizationOverride(let request) = command {
+                language = request.language
+                direction = request.layoutDirectionMode
+            }
+            return .localization(LocalizationState(
+                available: [.init(code: "fr", displayName: "French", isRightToLeft: false)],
+                developmentLanguage: "en", systemLanguage: "en", activeOverride: language, layoutDirectionMode: direction,
+                isLayoutRightToLeft: false, interceptedLookups: [], lastRefresh: nil))
+        }
+        let request: JSONValue = ["app": "peer-shop", "languages": ["fr"], "additional_apps": ["peer-notes"]]
+        inspector.accessLevel = .readOnly
+        inspector.temporaryWriteTarget = "peer-shop"
+        let denied = try await call("test_localizations", request)
+        XCTAssertTrue(denied.isError)
+        inspector.accessLevel = .full
+        let invalid = try await call("test_localizations", ["app": "peer-shop", "additional_apps": ["Notes"]])
+        XCTAssertTrue(invalid.isError)
+        XCTAssertTrue(inspector.sent.isEmpty)
+        let matrix = try await call("test_localizations", request)
+        XCTAssertFalse(matrix.isError, matrix.text)
+        XCTAssertEqual(matrix.structuredContent?["results"]?.arrayValue?.compactMap { $0["app"]?.stringValue },
+                       ["peer-shop", "peer-notes"])
+        XCTAssertEqual(inspector.sent.compactMap { entry -> String? in
+            guard case .setLocalizationOverride(let change) = entry.command else { return nil }
+            return entry.appID + "/" + (change.language ?? "system")
+        }, ["peer-shop/fr", "peer-shop/system", "peer-notes/fr", "peer-notes/system"])
     }
 }

@@ -11,6 +11,7 @@
 //   volyctl screenshot <udid> <bundle-id> app|view:<id> <out.png>
 //   volyctl source <udid> <bundle-id> <ClassName>
 //   volyctl simulator-window
+//   volyctl check --help                 UI audits and regression checks, live or offline
 //   volyctl mcp [--socket <path>]      MCP server on stdio, backed by a running Voly.app
 //   volyctl mcp-direct <udid>          the same tools without Voly.app, straight to the
 //                                      agents in one simulator (for scripted checks)
@@ -200,6 +201,9 @@ func run(_ arguments: [String]) async throws {
         return
     }
     switch verb {
+    case "check":
+        try await runChecks(Array(arguments.dropFirst()), coordinator: coordinator)
+
     case "integration":
         guard arguments.count >= 3 else { throw Failure("usage: volyctl integration enable|disable|status <udid>") }
         let udid = arguments[2]

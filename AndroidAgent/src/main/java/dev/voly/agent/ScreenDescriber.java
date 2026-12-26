@@ -304,6 +304,7 @@ final class ScreenDescriber {
         if (radius != null && radius > 0) Json.put(node, "cornerRadius", radius);
 
         List<String> state = new ArrayList<>();
+        if (item.secure) state.add("secure");
         if (Boolean.FALSE.equals(rows.get("isEnabled", Boolean.class))) state.add("disabled");
         if (Boolean.TRUE.equals(rows.get("isSelected", Boolean.class))) state.add("selected");
 
@@ -391,20 +392,20 @@ final class ScreenDescriber {
     /** Text, fonts, colors and control state for the widget classes that carry them. */
     private Content describeContent(View view, JSONObject node, List<String> state, List<String> flags) {
         Content content = new Content();
-        CharSequence label = view.getContentDescription();
+        boolean secure = isSecure(view);
+        CharSequence label = secure ? null : view.getContentDescription();
         if (label != null && label.length() > 0) Json.put(node, "accessibilityLabel", label.toString());
 
         if (view instanceof TextView) {
             TextView text = (TextView) view;
             CharSequence shown = text.getText();
-            boolean secure = isSecure(text);
             if (shown != null && shown.length() > 0) {
                 // What is typed into a password field stays in the app.
                 Json.put(node, "text", secure ? "(secure text, " + shown.length() + " characters)" : shown.toString());
                 content.hasText = true;
             }
             if (secure) state.add("secure");
-            CharSequence hint = text.getHint();
+            CharSequence hint = secure ? null : text.getHint();
             if (hint != null && hint.length() > 0) {
                 Json.put(node, "placeholder", hint.toString());
                 content.hasText = true;
@@ -470,11 +471,14 @@ final class ScreenDescriber {
 
     // MARK: Helpers
 
-    private static boolean isSecure(TextView text) {
+    static boolean isSecure(View view) {
+        if (!(view instanceof TextView)) return false;
+        TextView text = (TextView) view;
         if (text.getTransformationMethod() instanceof PasswordTransformationMethod) return true;
         int type = text.getInputType();
         int variation = type & (InputType.TYPE_MASK_CLASS | InputType.TYPE_MASK_VARIATION);
         return variation == (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+            || variation == (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
             || variation == (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
             || variation == (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
     }

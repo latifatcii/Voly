@@ -17,16 +17,17 @@ public final class OverlayHost {
     }
 
     public func highlight(viewID: ObjectID) {
-        guard let view = registry.object(for: viewID) as? UIView else {
+        guard let target = try? registry.target(for: viewID) else {
             clear()
             return
         }
+        let view = target.view
         ensureWindow(scene: view.window?.windowScene)
         guard let overlay = overlayWindow,
               let overlayRoot = overlay.rootViewController?.view
         else { return }
 
-        let frame = view.convert(view.bounds, to: overlayRoot)
+        let frame = view.convert(target.localBounds, to: overlayRoot)
 
         let layer = highlightLayer ?? {
             let l = CAShapeLayer()

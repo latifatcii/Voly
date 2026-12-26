@@ -10,6 +10,7 @@ struct LayoutTab: View {
         ScrollView {
             if let node = selectedNode() {
                 VStack(alignment: .leading, spacing: 14) {
+                    LiveHistoryPanel(session: session)
                     viewSection(node)
                     constraintsSection(node)
                 }
@@ -108,6 +109,7 @@ struct LayoutTab: View {
                     ConstraintCard(
                         constraint: c,
                         anchorObjectID: node.id,
+                        android: session.isActiveAgentAndroid,
                         onChange: { req in
                             Task { await session.setConstraint(req) }
                         }
