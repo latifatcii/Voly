@@ -25,7 +25,7 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
 
 1. Download `Voly-<version>.dmg` from [Releases](https://github.com/latifatcii/Voly/releases).
 2. Open it and drag **Voly** into **Applications**.
-3. Open Voly. The 2.1.1 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
+3. Open Voly. The 2.1.2 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
 
 Requirements: macOS 14 or later, and Xcode with at least one iOS Simulator runtime. Runtime integration is verified on Xcode 26.2 with the iOS 18.3 and 26.2 simulator runtimes and on Xcode 27.2 with the iOS 27.2 runtime; on a runtime it can't work with, Voly says so instead of guessing. Simulators are shown by Simulator.app through Xcode 26 and by Device Hub from Xcode 27; Voly works next to either.
 
@@ -186,7 +186,7 @@ UINavigationTransitionView #9 › UIViewControllerWrapperView #10 › UIView #11
 | `test_localizations` | Audit selected languages and optionally test other devices using exact handles in `additional_apps` |
 | `get_edit_history`, `undo_changes`, `redo_changes` | Review reversible edits and replay by `edit_id` |
 | `prepare_source_change`, `apply_source_change` | Produce a fix summary and request a local approval for a supported source change |
-| `diagnostics_status` | Check scopes and see recent tool names and timestamps |
+| `diagnostics_status` | Check current permissions, their duration and recent tool calls |
 | `run_ui_matrix`, `device_control` | Check up to 24 conditions and manage supported simulator settings |
 | `capture_launch`, `trace_read`, `wait_for_request`, `trace_pause`, `trace_clear` | Inspect app HTTP activity and control capture |
 | `curl_capture`, `export_curl` | [Copy a request as cURL](DIAGNOSTICS.md#copy-a-request-as-curl) with short-lived, host-specific capture |
@@ -199,7 +199,8 @@ All 53 tools are listed through MCP. Reports retain readable text and expose str
 
 
 - **Local only.** The agent starts `Voly --mcp`, which talks to the running Voly over a socket in `~/Library/Developer/Voly/` that only your user can open. Nothing listens on the network.
-- **Access controls.** Fresh installations start in read-only mode. Under **AI Agents** you can disable inspection, enable edits for just the current process, or allow edits globally. Relaunch, multi-device writes and source approval requests require global edit permission. Preference values have their own switch and start hidden. Previously saved edit preferences are respected.
+- **Access controls.** Open **Diagnostics Studio → Agents** or the **AI Agents** menu to choose **Always Allow**, **Allow Until Quit** or **Never Allow** for each [MCP permission](DIAGNOSTICS.md#agent-permissions). **Always Allow** survives restarts and updates. Voly preserves your existing saved choices when you upgrade. New installations allow inspection only.
+- **Editing.** You can grant edits for the current app process only. Relaunch, multi-device writes and source approval requests require **Allow Agents to Change the App**. Writing a source file still requires your approval in Voly.
 - **Direct CLI clients.** `mcp-direct` connects to the agents independently with write access. Use isolated devices. The app’s permission switches only govern its own socket. Direct clients cannot approve source patches.
 - **Voly starts when it is needed.** Having the server configured doesn't launch anything; the first tool call starts Voly if it isn't running. Apps launched after that are inspectable.
 - **Missing tools after an update?** In **Diagnostics Studio → Agents**, choose **Check tool list**. Point TYCode or your other client at the executable shown under **JSON**, with the argument `--mcp`, then reconnect that server. The relay refreshes schemas from the running app whenever the client lists tools. With Voly closed it uses the built-in definitions.
@@ -349,7 +350,7 @@ scripts/package-release.sh
 
 # Distribution build using a local Developer ID Application identity
 # Optionally export VOLY_NOTARY_PROFILE with a stored notarytool profile
-VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.1.1
+VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.1.2
 ```
 
 ```

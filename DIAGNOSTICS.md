@@ -31,7 +31,7 @@ The buffer holds the most recent 20 requests started for one exact hostname, acr
 
 Supported sources are injected iOS Simulator URLSession tasks and compatible Android Emulator OkHttp calls. Voly skips Android platform cache callbacks and rejects unsupported exports such as file uploads, streams, custom bodies or binary data. Android header names must be unique. No stream is consumed to assemble a command.
 
-For MCP, grant **Network summaries** and **cURL request export** for this Voly session. Starting or stopping a capture also requires full write access. Use a test account and send the following tool calls in order, substituting the current app and event ID.
+For MCP, grant **Network summaries** and **cURL request export**. Starting or stopping a capture also requires full write access. Even with **Always Allow**, each capture expires and erases its buffer. Use a test account and send the following tool calls in order, substituting the current app and event ID.
 
 | Tool | Example arguments |
 | --- | --- |
@@ -88,17 +88,32 @@ Enable **JSON** or call `trace_pause` with `{"paused":false,"inspect_json":true}
 
 ## Agent permissions
 
-Voly exposes the same diagnostics through its existing MCP server. Open **Diagnostics Studio → Agents** to test the local connection, preview client configuration, review the last 50 tool names and timestamps, and grant permissions. Diagnostic permissions start disabled, expire on quit and clear when agent access is disabled. Inspect `diagnostics_status` for permissions and tool availability. These switches govern requests through the Voly app. A user running an independent direct debug client manages its access separately.
+Open **Diagnostics Studio → Agents** or the **AI Agents** menu. The menu groups the seven diagnostic permissions under **Diagnostics**. Choose a mode for each permission.
 
-| Grant | Tools |
-| --- | --- |
-| Network summaries | `trace_read`, `wait_for_request` and session contracts. Contract writes require editing access. |
-| cURL request export | `curl_capture`, `export_curl`. Requires Network summaries. Changing capture also requires full write access. |
-| Network simulation | `trace_pause`, `trace_clear`, `mock_set`, `mock_clear`, `throttle`, `run_scenario`. Also requires summaries and full write access. |
-| Simulator controls | `device_control`, display-changing matrices and session favorites. `capture_launch` requires this, summaries and full write access. |
-| Performance metrics | `performance_sample` |
-| App console | `app_console` |
-| Issue reports | `design_diff`, `create_issue_report` and matrix HTML export |
+| Mode | Effect | MCP value |
+| --- | --- | --- |
+| Always Allow | Keep access across Voly restarts and updates. | `always` |
+| Allow Until Quit | Access ends when Voly quits or restarts for an update. | `until_quit` |
+| Never Allow | Deny access until you change the setting. | `never` |
+
+New installations allow inspection only. Updates preserve previously saved choices. Setting **Allow Agents to Inspect Apps** to **Never Allow** blocks all MCP tool calls through Voly and clears temporary grants, including edits for the current process. Other **Always Allow** choices take effect again when you restore inspection.
+
+Agents can read these settings through `diagnostics_status` and `get_app_state`. Both return current diagnostic access as booleans in `permissions` and the selected modes in `permission_modes`. Only you can change the modes in Voly. Independent direct debug clients manage access separately.
+
+To verify a setup, use **Diagnostics Studio → Agents → Check tool list**. The same panel shows the client configuration and the last 50 tool names and timestamps.
+
+| Permission | Mode key | What it allows |
+| --- | --- | --- |
+| Allow Agents to Inspect Apps | `inspect` | Basic inspection and access to the MCP server's other tools, subject to their own permissions. |
+| Allow Agents to Change the App | `edit` | Full write access. **Allow Edits for Current Process Only** is a separate temporary grant for limited edits. Source writes still require your approval. |
+| Allow Preference Values | `preferences` | Read preference values in `get_user_defaults`. |
+| Network summaries | `network` | `trace_read`, `wait_for_request` and session contracts. Contract writes require editing access. |
+| cURL request export | `curl` | `curl_capture`, `export_curl`. Requires Network summaries. Changing capture also requires full write access. |
+| Network simulation | `simulation` | `trace_pause`, `trace_clear`, `mock_set`, `mock_clear`, `throttle`, `run_scenario`. Also requires summaries and full write access. |
+| Simulator controls | `device` | `device_control`, display-changing matrices and session favorites. `capture_launch` requires this, summaries and full write access. |
+| Performance metrics | `performance` | `performance_sample` |
+| App console | `console` | `app_console` |
+| Issue reports | `reports` | `design_diff`, `create_issue_report` and matrix HTML export |
 
 ## Regression checks
 

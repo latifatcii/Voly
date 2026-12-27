@@ -17,64 +17,48 @@ nonisolated(unsafe) private let log = Logger(subsystem: "com.latifatci.Voly", ca
 @MainActor
 @Observable
 final class MCPService {
-    static let enabledKey = "voly.mcp.enabled"
-    static let changesKey = "voly.mcp.allowChanges"
-
     struct ToolCall: Equatable {
         let name: String
         let date: Date
     }
 
-    /// Agents may read from apps at all.
-    var isEnabled: Bool {
-        didSet { defaults.set(isEnabled, forKey: Self.enabledKey); temporaryWriteTarget = nil; if !isEnabled { scopes.removeAll() } }
+    fileprivate let permissions: MCPPermissionStore
+    var isEnabled: Bool { permissions.allows(.inspect) }
+    var allowsChanges: Bool { permissions.allows(.edit) }
+    var temporaryWriteTarget: String? {
+        get { permissions.temporaryWriteTarget }
+        set { permissions.temporaryWriteTarget = newValue }
     }
-    /// Agents may also change the running app (properties, constraints,
-    /// navigation, language, defaults, relaunch).
-    var allowsChanges: Bool {
-        didSet { defaults.set(allowsChanges, forKey: Self.changesKey); temporaryWriteTarget = nil }
-    }
-    var temporaryWriteTarget: String?
     var activeTarget: String? { session?.state.activePeerID }
-    var showsPreferenceValues: Bool {
-        didSet { defaults.set(showsPreferenceValues, forKey: "voly.mcp.preferenceValues") }
+
+    func mode(for permission: MCPPermission) -> MCPPermissionMode {
+        permissions.mode(for: permission)
     }
-    /// Diagnostics scopes deliberately expire when Voly quits or access is disabled.
-    enum Scope: String, CaseIterable {
-        case network = "Network summaries"
-        case requestExport = "cURL request export"
-        case changes = "Network simulation"
-        case device = "Simulator controls"
-        case console = "App console"
-        case performance = "Performance metrics"
-        case reports = "Issue reports"
+
+    func setMode(_ mode: MCPPermissionMode, for permission: MCPPermission) {
+        permissions.setMode(mode, for: permission)
     }
-    var scopes = Set<Scope>()
+
     private(set) var recentCalls: [ToolCall] = []
     private(set) var lastToolCall: ToolCall?
     private(set) var toolCallCount = 0
     /// Why agents can't reach this Voly, when the socket couldn't be opened.
     private(set) var listenError: String?
 
-    private let defaults: UserDefaults
     private weak var session: InspectorSession?
     private var listener: MCPSocketListener?
 
     init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
+        var sessionGrants = Set<MCPPermission>()
         #if DEBUG
-        let scripted = ScriptedRun.simulators != nil && ProcessInfo.processInfo.environment["VOLY_SCRIPTED_RUN"] == "1"
-        #else
-        let scripted = false
-        #endif
-        #if DEBUG
-        if scripted, ProcessInfo.processInfo.environment["VOLY_DIAGNOSTICS_TESTS"] == "1" {
-            scopes = Set(Scope.allCases)
+        if ScriptedRun.simulators != nil && ProcessInfo.processInfo.environment["VOLY_SCRIPTED_RUN"] == "1" {
+            sessionGrants = [.inspect, .edit, .preferences]
+            if ProcessInfo.processInfo.environment["VOLY_DIAGNOSTICS_TESTS"] == "1" {
+                sessionGrants.formUnion(MCPPermission.diagnostics)
+            }
         }
         #endif
-        isEnabled = scripted || (defaults.object(forKey: Self.enabledKey) as? Bool ?? true)
-        allowsChanges = scripted || defaults.bool(forKey: Self.changesKey)
-        showsPreferenceValues = scripted || defaults.bool(forKey: "voly.mcp.preferenceValues")
+        permissions = MCPPermissionStore(defaults: defaults, sessionGrants: sessionGrants)
     }
 
     var access: MCPAccess {
@@ -144,23 +128,20 @@ final class MCPSessionBridge: MCPInspecting {
     }
 
     var temporaryWriteTarget: String? { get async { service?.temporaryWriteTarget } }
-    var showsPreferenceValues: Bool {
-        get async { local || service?.showsPreferenceValues == true }
+    var permissionModes: [MCPPermission: MCPPermissionMode] { get async { service?.permissions.modes ?? [:] } }
+
+    private func allows(_ permission: MCPPermission) -> Bool {
+        local || service?.permissions.allows(permission) == true
     }
 
-    var allowsDeviceControls: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.device) == true) } }
-
-    var allowsNetworkRead: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.network) == true) } }
-
-    var allowsRequestExport: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.requestExport) == true) } }
-
-    var allowsNetworkChanges: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.changes) == true) } }
-
-    var allowsConsole: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.console) == true) } }
-
-    var allowsPerformance: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.performance) == true) } }
-
-    var allowsReports: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.reports) == true) } }
+    var showsPreferenceValues: Bool { get async { allows(.preferences) } }
+    var allowsDeviceControls: Bool { get async { allows(.device) } }
+    var allowsNetworkRead: Bool { get async { allows(.network) } }
+    var allowsRequestExport: Bool { get async { allows(.curl) } }
+    var allowsNetworkChanges: Bool { get async { allows(.simulation) } }
+    var allowsConsole: Bool { get async { allows(.console) } }
+    var allowsPerformance: Bool { get async { allows(.performance) } }
+    var allowsReports: Bool { get async { allows(.reports) } }
 
     func apps() async -> [MCPApp] {
         guard let session else { return [] }

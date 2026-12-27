@@ -93,6 +93,8 @@ public enum MCPAccess: Sendable, Equatable {
 /// top of its inspector session; faked in tests.
 public protocol MCPInspecting: Sendable {
     var access: MCPAccess { get async }
+    /// Configured choices, distinct from active grants and process-specific overrides.
+    var permissionModes: [MCPPermission: MCPPermissionMode] { get async }
     var allowsReports: Bool { get async }
     var allowsPerformance: Bool { get async }
     var allowsConsole: Bool { get async }
@@ -134,6 +136,7 @@ public protocol MCPInspecting: Sendable {
 }
 
 public extension MCPInspecting {
+    var permissionModes: [MCPPermission: MCPPermissionMode] { get async { [:] } }
     func diagnosticHistory() async -> [JSONValue] { [] }
     func launch(_ app: MCPApp, arguments: [String]) async throws {
         throw InspectorError.unavailable("Launch arguments require Voly.")

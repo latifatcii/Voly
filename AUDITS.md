@@ -71,7 +71,7 @@ Open **Inspection Lab → UI test matrix** on the screen to check. Choose langua
 
 Agents call `run_ui_matrix` with the same `config` as `audit_screen`. The existing `test_localizations` tool also accepts `config`. Use exact `list_apps` handles in `additional_apps`. Each row in `structuredContent.results` includes requested settings, observed appearance and text size, notes and an audit. A partial row needs review. Android may recreate the activity and apps may override device settings. Voly attempts to restore the original settings even on cancellation and reports any failure. It leaves conflicting external display changes in place.
 
-Both CLI commands below use a running Voly.app. For agent and CLI changes, enable **AI Agents → Allow Agents to Change the App**. Device actions and display variants also require **AI Agents → Diagnostics • Until Quit → Simulator controls**. The matrix shares the exit codes and report formats of `check`.
+The CLI commands below use a running Voly.app. For agent and CLI changes, grant **AI Agents → Allow Agents to Change the App**. Device actions and display variants also require **AI Agents → Diagnostics → Simulator controls**. Choose **Allow Until Quit** for a single Voly session or **Always Allow** to [keep access across updates](DIAGNOSTICS.md#agent-permissions). The matrix shares the exit codes and report formats of `check`.
 
 ```sh
 "$VOLYCTL" matrix --app "$BUNDLE" --languages en,fr --appearances light,dark \

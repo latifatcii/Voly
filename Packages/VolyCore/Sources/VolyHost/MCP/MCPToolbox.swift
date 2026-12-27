@@ -713,6 +713,11 @@ public struct MCPToolbox: MCPToolProviding {
 
     // MARK: - App state
 
+    func configuredPermissionModes() async -> JSONValue {
+        let modes = await inspector.permissionModes
+        return .object(Dictionary(uniqueKeysWithValues: modes.map { ($0.key.rawValue, .string($0.value.rawValue)) }))
+    }
+
     func diagnosticPermissions() async -> JSONValue {
         [
             "network": .bool(await inspector.allowsNetworkRead), "curl": .bool(await inspector.allowsRequestExport), "simulation": .bool(await inspector.allowsNetworkChanges),
@@ -735,9 +740,11 @@ public struct MCPToolbox: MCPToolProviding {
             lines.append(Self.describe(localization, platform: app.platform))
         }
         let scopes = await diagnosticPermissions()
+        let modes = await configuredPermissionModes()
         let simulator = (app.simulatorUDID.map { app.platform == .android ? AndroidDevicePolicy.isEmulator($0) : UUID(uuidString: $0) != nil }) ?? false
         lines.append("Diagnostics access · " + String(decoding: scopes.encoded(), as: UTF8.self))
-        return .report(lines.joined(separator: "\n"), data: ["permissions": scopes, "simulator": .bool(simulator),
+        if modes != [:] { lines.append("Permission modes · " + String(decoding: modes.encoded(), as: UTF8.self)) }
+        return .report(lines.joined(separator: "\n"), data: ["permissions": scopes, "permission_modes": modes, "simulator": .bool(simulator),
             "platform": .string(app.platform.rawValue), "writes": .bool(await inspector.access == .full)])
     }
 

@@ -13,7 +13,7 @@ extension MCPToolbox {
                      ("query",string("Space-separated route text, host:, method:, status:>=400, slow:>300ms or mocked:true"))]
         let target = ["method","host","path","status"]
         return [
-            MCPTool(name:"diagnostics_status", title:"Check agent connection and access", description:"Verify the live host, list diagnostic scopes, tool count and up to 50 tool names and timestamps. No arguments are logged.", inputSchema:schema([])),
+            MCPTool(name:"diagnostics_status", title:"Check agent connection and access", description:"Verify the live host, read effective diagnostic grants, configured permission modes, tool count and up to 50 tool names and timestamps. No arguments are logged.", inputSchema:schema([])),
             MCPTool(name:"saved_links", title:"List favorite test links", description:"Session favorites for this app. Requires device controls.", inputSchema:schema([app])),
             MCPTool(name:"save_link", title:"Pin or remove a test link", description:"Manage session links for this app. No credentials, query or fragment.", inputSchema:schema([app,("url",string("Test deep link")),("remove",boolean("Forget the link"))],required:["url"]), changesApp:true),
             MCPTool(name:"trace_read", title:"Read network activity", description:"Bounded redacted HTTP summaries, latency histogram, repeated routes and coverage. Requires Network summaries.", inputSchema:schema(trace)),
@@ -38,8 +38,12 @@ extension MCPToolbox {
     func diagnostics(_ name: String, _ args: Arguments) async throws -> MCPToolResult {
         if name == "diagnostics_status" {
             let permissions = await diagnosticPermissions()
-            return .report("Connected · \(tools.count) tools. Permissions apply to the current Voly session.",
-                           data:["permissions":permissions, "tools":.int(Int64(tools.count)), "calls":.array(await inspector.diagnosticHistory())])
+            let modes = await configuredPermissionModes()
+            var description = "Connected · \(tools.count) tools."
+            if modes != [:] {
+                description += "\nPermission modes · " + String(decoding: modes.encoded(), as: UTF8.self)
+            }
+            return .report(description, data:["permissions":permissions, "permission_modes":modes, "tools":.int(Int64(tools.count)), "calls":.array(await inspector.diagnosticHistory())])
         }
         if name == "capture_launch", args.raw["bundle_id"] != nil || args.raw["simulator"] != nil {
             return try await captureWithoutAgent(args)
@@ -96,7 +100,7 @@ extension MCPToolbox {
         guard await inspector.allowsNetworkRead else { throw ToolError("Enable Network summaries in AI Agents → Diagnostics.") }
         if name == "curl_capture" || name == "export_curl" {
             guard await inspector.allowsRequestExport else {
-                throw ToolError("Enable cURL request export in AI Agents → Diagnostics for this session.")
+                throw ToolError("Enable cURL request export in AI Agents → Diagnostics.")
             }
             if name == "export_curl" {
                 guard let id = args.int("id"), id > 0 else { throw ToolError("Select a captured request ID.") }

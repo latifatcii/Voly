@@ -288,14 +288,26 @@ struct StudioPanel: View {
                 Button("Check tool list") { checkToolList() }.disabled(busy)
             }
             if let error = service.listenError { Text(error).foregroundStyle(VolyTheme.danger) }
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Diagnostics access · until quit").font(VolyTheme.title)
-                ForEach(MCPService.Scope.allCases, id: \.self) { scope in
-                    Toggle(scope.rawValue, isOn: Binding(get: { service.scopes.contains(scope) }, set: { active in
-                        if active { service.scopes.insert(scope) } else { service.scopes.remove(scope) }
-                    })).disabled(!service.isEnabled)
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Agent permissions").font(VolyTheme.title)
+                permissionRow(.inspect, label: "Inspect apps")
+                permissionRow(.edit, label: "Change the app")
+                permissionRow(.preferences, label: "Preference values")
+                if !service.isEnabled {
+                    Text("Inspection is off. All agent access is blocked. Saved choices apply when you enable inspection.")
+                        .font(VolyTheme.small).foregroundStyle(VolyTheme.warning)
+                } else if service.temporaryWriteTarget != nil {
+                    Text("Temporary edits are enabled for the current process only.")
+                        .font(VolyTheme.small).foregroundStyle(VolyTheme.warning)
                 }
-                Text("Enable agents and changes from the Voly menu. Network simulation also requires summaries and write access.").font(VolyTheme.small).foregroundStyle(VolyTheme.dim)
+                Divider().padding(.vertical, 2)
+                Text("Diagnostics").font(VolyTheme.title)
+                ForEach(MCPPermission.diagnostics, id: \.self) { permission in
+                    permissionRow(permission, label: permission.title)
+                }
+                Text("Always Allow survives updates. Allow Until Quit ends when Voly closes or you turn off inspection.")
+                    .font(VolyTheme.small).foregroundStyle(VolyTheme.dim)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 3)
             }.volyCard()
             VStack(alignment: .leading, spacing: 8) {
                 Picker("Setup", selection: $setup) { Text("Codex").tag(0); Text("Claude Code").tag(1); Text("JSON").tag(2) }.labelsHidden().pickerStyle(.segmented)
@@ -307,6 +319,24 @@ struct StudioPanel: View {
                 HStack { Text(call.name).font(VolyTheme.code()); Spacer(); Text(call.date, style: .time).foregroundStyle(VolyTheme.dim) }
             }
         }
+    }
+
+    private func permissionRow(_ permission: MCPPermission, label: String) -> some View {
+        let service = session.agentAccess
+        let mode = Binding(
+            get: { service.mode(for: permission) },
+            set: { service.setMode($0, for: permission) }
+        )
+        return HStack(spacing: 8) {
+            Text(label).foregroundStyle(permission == .inspect || service.isEnabled ? VolyTheme.text : VolyTheme.dim)
+            Spacer(minLength: 0)
+            Picker(label, selection: mode) {
+                ForEach(MCPPermissionMode.allCases, id: \.self) { choice in
+                    Text(choice.title).tag(choice)
+                }
+            }.labelsHidden().pickerStyle(.menu).frame(width: 136)
+                .accessibilityLabel(label).accessibilityHint(permission.help)
+        }.help(permission.help)
     }
 
     private func checkToolList() {

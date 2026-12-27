@@ -159,53 +159,58 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     // MARK: - AI agents
 
-    @objc private func toggleScope(_ item: NSMenuItem) {
-        guard let access = agentAccess, access.isEnabled, let name = item.representedObject as? String,
-              let scope = MCPService.Scope(rawValue: name) else { return }
-        if !access.scopes.insert(scope).inserted { access.scopes.remove(scope) }
+    private struct PermissionChoice {
+        let permission: MCPPermission
+        let mode: MCPPermissionMode
+    }
+
+    @objc private func permissionSelected(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? PermissionChoice else { return }
+        agentAccess?.setMode(choice.mode, for: choice.permission)
+    }
+
+    private func permissionItem(_ permission: MCPPermission, access: MCPService) -> NSMenuItem {
+        let current = access.mode(for: permission)
+        let item = NSMenuItem(title: permission.title, action: nil, keyEquivalent: "")
+        item.toolTip = permission.help
+        let inactive = permission != .inspect && !access.isEnabled
+        let summary = inactive ? "Inactive · \(current.title)" : current.title
+        if #available(macOS 14.4, *) {
+            item.subtitle = summary
+        } else {
+            item.title += " · \(summary)"
+        }
+
+        let choices = NSMenu(title: permission.title)
+        for mode in MCPPermissionMode.allCases {
+            let option = NSMenuItem(title: mode.title, action: #selector(permissionSelected(_:)), keyEquivalent: "")
+            option.target = self
+            option.representedObject = PermissionChoice(permission: permission, mode: mode)
+            option.state = mode == current ? .on : .off
+            choices.addItem(option)
+        }
+        item.submenu = choices
+        return item
     }
 
     private func rebuildAgentsMenu() {
         agentsMenu.removeAllItems()
         guard let access = agentAccess else { return }
 
-        let inspect = NSMenuItem(
-            title: "Allow Agents to Inspect Apps", action: #selector(agentInspectSelected(_:)), keyEquivalent: ""
-        )
-        inspect.target = self
-        inspect.state = access.isEnabled ? .on : .off
-        inspect.toolTip = "Let AI coding agents (Claude Code, Cursor, Codex, …) read the view tree, properties, constraints and screenshots of apps Voly is connected to. Local only."
-        agentsMenu.addItem(inspect)
-
-        let change = NSMenuItem(
-            title: "Allow Agents to Change the App", action: #selector(agentChangesSelected(_:)), keyEquivalent: ""
-        )
-        change.target = access.isEnabled ? self : nil
-        change.state = access.isEnabled && access.allowsChanges ? .on : .off
-        change.isEnabled = access.isEnabled
-        change.toolTip = "Also let agents change the running app: view properties, constraints, navigation, language, user defaults, relaunching. Source changes also need confirmation in Voly."
-        agentsMenu.addItem(change)
+        agentsMenu.addItem(permissionItem(.inspect, access: access))
+        agentsMenu.addItem(permissionItem(.edit, access: access))
         let temporary = NSMenuItem(title: "Allow Edits for Current Process Only",
                                    action: #selector(temporaryChanges(_:)), keyEquivalent: "")
         temporary.state = access.temporaryWriteTarget == nil ? .off : .on
         temporary.isEnabled = access.isEnabled && !access.allowsChanges && (access.activeTarget != nil || temporary.state == .on)
         temporary.target = temporary.isEnabled ? self : nil
         agentsMenu.addItem(temporary)
-        let values = NSMenuItem(title: "Allow Preference Values", action: #selector(preferenceValues(_:)), keyEquivalent: "")
-        values.state = access.showsPreferenceValues ? .on : .off
-        values.isEnabled = access.isEnabled
-        values.target = access.isEnabled ? self : nil
-        agentsMenu.addItem(values)
+        agentsMenu.addItem(permissionItem(.preferences, access: access))
         let scopes = NSMenu()
-        for scope in MCPService.Scope.allCases {
-            let item = NSMenuItem(title: scope.rawValue, action: #selector(toggleScope(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = scope.rawValue
-            item.state = access.scopes.contains(scope) ? .on : .off
-            item.isEnabled = access.isEnabled
-            scopes.addItem(item)
+        for permission in MCPPermission.diagnostics {
+            scopes.addItem(permissionItem(permission, access: access))
         }
-        let permissions = NSMenuItem(title: "Diagnostics • Until Quit", action: nil, keyEquivalent: "")
+        let permissions = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
         permissions.submenu = scopes
         agentsMenu.addItem(permissions)
 
@@ -240,21 +245,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return "Last request: \(last.name), \(when) (\(count) so far)"
     }
 
-    @objc private func agentInspectSelected(_ sender: NSMenuItem) {
-        agentAccess?.isEnabled = sender.state != .on
-    }
-
     @objc private func temporaryChanges(_ sender: NSMenuItem) {
-        guard let access = agentAccess else { return }
+        guard let access = agentAccess, access.isEnabled, !access.allowsChanges else { return }
         access.temporaryWriteTarget = sender.state == .on ? nil : access.activeTarget
-    }
-
-    @objc private func preferenceValues(_ sender: NSMenuItem) {
-        agentAccess?.showsPreferenceValues = sender.state != .on
-    }
-
-    @objc private func agentChangesSelected(_ sender: NSMenuItem) {
-        agentAccess?.allowsChanges = sender.state != .on
     }
 
     @objc private func copyAgentSetupSelected(_ sender: NSMenuItem) {

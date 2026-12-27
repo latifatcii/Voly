@@ -34,7 +34,7 @@ extension MCPToolbox {
 
     func requireDevicePermission() async throws {
         guard await inspector.access == .full, await inspector.allowsDeviceControls else {
-            throw ToolError("Enable full write access and AI Agents → Diagnostics • Until Quit → Simulator controls in Voly.")
+            throw ToolError("Enable full write access and AI Agents → Diagnostics → Simulator controls in Voly.")
         }
     }
 

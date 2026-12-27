@@ -12,6 +12,7 @@ import VolyProtocol
 private final class FakeInspector: MCPInspecting, @unchecked Sendable {
     private let lock = NSLock()
     var accessLevel = MCPAccess.full
+    var permissionModes: [MCPPermission: MCPPermissionMode] = [:]
     var temporaryWriteTarget: String?
     var showsPreferenceValues = true
     var allowsNetworkRead = false
@@ -1062,6 +1063,40 @@ extension MCPToolboxTests {
             ["method":"GET","url":"https://name:secret@local.test","headers":[:]],
             ["method":"GET","url":"https://local.test","headers":[:],"body":"x\u{0}y"]
         ] { XCTAssertThrowsError(try CurlCommand.render(invalid)) }
+    }
+
+    func test_permission_modes_are_reported_without_granting_access() async throws {
+        _ = useDiagnostics()
+        inspector.accessLevel = .readOnly
+        inspector.allowsRequestExport = true
+        inspector.allowsNetworkChanges = false
+        inspector.allowsReports = false
+        inspector.allowsDeviceControls = false
+        inspector.showsPreferenceValues = false
+        inspector.permissionModes = Dictionary(uniqueKeysWithValues: MCPPermission.allCases.map { ($0, .never) })
+        inspector.permissionModes[.inspect] = .always
+        inspector.permissionModes[.network] = .always
+        inspector.permissionModes[.curl] = .untilQuit
+        for name in ["diagnostics_status", "get_app_state"] {
+            let result = try await call(name)
+            XCTAssertFalse(result.isError, result.text)
+            let data = try XCTUnwrap(result.structuredContent)
+            for (permission, mode) in inspector.permissionModes {
+                XCTAssertEqual(data["permission_modes"]?[permission.rawValue], .string(mode.rawValue), name)
+            }
+            XCTAssertEqual(data["permissions"]?["network"], true)
+            XCTAssertEqual(data["permissions"]?["curl"], true)
+            XCTAssertEqual(data["permissions"]?["simulation"], false)
+            XCTAssertTrue(result.text.contains("until_quit"))
+        }
+        _ = try await call("diagnostics_status", ["permission_modes": ["edit": "always", "simulation": "always"]])
+        let denied = try await call("throttle", ["offline": true])
+        XCTAssertTrue(denied.isError)
+        XCTAssertEqual(inspector.permissionModes[.edit], .never)
+        XCTAssertEqual(inspector.permissionModes[.simulation], .never)
+        inspector.accessLevel = .off
+        let blocked = try await call("diagnostics_status")
+        XCTAssertTrue(blocked.isError)
     }
 
     func test_diagnostic_capabilities_are_separate_and_off_by_default() async throws {
