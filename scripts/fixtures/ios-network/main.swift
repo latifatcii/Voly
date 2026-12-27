@@ -54,6 +54,9 @@ final class EarlyScene: UIResponder, UIWindowSceneDelegate {
         guard let scene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: scene)
         let controller = UIViewController()
+        if Bundle.main.object(forInfoDictionaryKey: "FixtureForceLight") as? Bool == true {
+            controller.overrideUserInterfaceStyle = .light
+        }
         controller.view.backgroundColor = .systemBackground
         let label = UILabel()
         label.accessibilityIdentifier = "network-log"
@@ -66,7 +69,22 @@ final class EarlyScene: UIResponder, UIWindowSceneDelegate {
         button.accessibilityIdentifier = "request-orders"
         button.setTitle("Request /orders", for: .normal)
         button.addAction(UIAction { _ in Requests.fetch("orders") }, for: .touchUpInside)
-        let stack = UIStackView(arrangedSubviews: [label, button])
+        let post = UIButton(type: .system)
+        post.accessibilityIdentifier = "post-orders"
+        post.setTitle("POST /orders", for: .normal)
+        post.addAction(UIAction { _ in
+            var request = URLRequest(url: Requests.url("orders"))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("fixture", forHTTPHeaderField: "X-Demo")
+            request.setValue("Bearer dummy-value", forHTTPHeaderField: "Authorization")
+            request.httpBody = Data(#"{"count":2,"name":"O'Brien","token":"dummy-value"}"#.utf8)
+            URLSession.shared.dataTask(with: request) { _, response, _ in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                DispatchQueue.main.async { Requests.record("post", status: status) }
+            }.resume()
+        }, for: .touchUpInside)
+        let stack = UIStackView(arrangedSubviews: [label, button, post])
         stack.axis = .vertical
         stack.spacing = 22
         stack.translatesAutoresizingMaskIntoConstraints = false

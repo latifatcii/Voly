@@ -45,6 +45,29 @@ final class LocalizationSupportTests: XCTestCase {
         // Simplified vs Traditional are not interchangeable.
         XCTAssertNil(LocalizationOverrideStore.bestLocalization(in: ["zh-Hant"], for: "zh-Hans"))
         XCTAssertNil(LocalizationOverrideStore.bestLocalization(in: ["Base"], for: "Base"))
+        XCTAssertNil(LocalizationOverrideStore.bestLocalization(in: ["en-US", "en-GB"], for: "en"))
+        XCTAssertNil(LocalizationOverrideStore.bestLocalization(in: ["zh-Hant", "zh-Hans"], for: "zh"))
+        XCTAssertEqual(LocalizationOverrideStore.candidates(in: ["zh-Hans", "zh-Hant"], for: "zh_Hant_TW"), ["zh-Hant"])
+    }
+
+    func test_regionOnlyOverridesKeysItActuallyShips() throws {
+        let bundle = try makeBundle(at: appRoot, tables: [
+            "pt-BR": ["Localizable": ["greeting": "Oi"]],
+            "pt": ["Localizable": ["greeting": "Olá", "bye": "Adeus"]],
+            "en": ["Localizable": ["other": "Other"]]
+        ])
+        let store = LocalizationOverrideStore(appRoot: appRoot.path)
+        store.setLanguage("pt_BR")
+        let targets = store.overrideBundles(for: bundle)
+        XCTAssertEqual(targets.map { $0.bundleURL.lastPathComponent }, ["pt-BR.lproj", "pt.lproj"])
+        func resolve(_ key: String) -> String? {
+            targets.lazy.map { $0.localizedString(forKey: key, value: "MISSING", table: nil) }.first { $0 != "MISSING" }
+        }
+        XCTAssertEqual(resolve("greeting"), "Oi")
+        XCTAssertEqual(resolve("bye"), "Adeus")
+        XCTAssertNil(resolve("other"))
+        store.setLanguage("en")
+        XCTAssertEqual(store.overrideBundles(for: bundle).count, 1)
     }
 
     // MARK: - override store
@@ -142,6 +165,8 @@ final class LocalizationSupportTests: XCTestCase {
         index.add(strings: ["menu.open": "Open", "state.open": "Open"], table: "Localizable", bundlePath: "/app")
         let german = ["menu.open": "Öffnen", "state.open": "Geöffnet"]
         XCTAssertEqual(index.resolve("Open") { german[$0.key] }, .ambiguous)
+        XCTAssertEqual(index.resolve("Open") { $0.key == "menu.open" ? "Öffnen" : nil }, .ambiguous)
+        XCTAssertEqual(index.resolve("Open") { _ in nil }, .unknown)
         // Same translation for every key is not ambiguous.
         XCTAssertEqual(index.resolve("Open") { _ in "Ouvrir" }, .translated("Ouvrir"))
     }

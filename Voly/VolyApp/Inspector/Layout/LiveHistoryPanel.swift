@@ -124,6 +124,28 @@ struct LiveHistoryPanel: View {
 }
 
 extension MCPSessionBridge {
+    func chooseSourcePatch(_ choices: [LiveSourcePatch]) async throws -> Int {
+        guard NSApp.modalWindow == nil else {
+            throw InspectorError.unavailable("Finish reviewing the current dialog first.")
+        }
+        let alert = NSAlert()
+        alert.messageText = "Which source file should Voly review?"
+        alert.informativeText = "Several files contain this identifier and previous value. You’ll review the exact change next."
+        let files = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 480, height: 26), pullsDown: false)
+        files.addItem(withTitle: "Choose a file…")
+        for choice in choices {
+            files.addItem(withTitle: "\(choice.url.path):\(choice.line)")
+        }
+        alert.accessoryView = files
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Review Change")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertSecondButtonReturn, files.indexOfSelectedItem > 0 else {
+            throw InspectorError.unavailable("No file selected. No source file was changed.")
+        }
+        return files.indexOfSelectedItem - 1
+    }
+
     func confirmSourcePatch(_ patch: LiveSourcePatch) async throws {
         guard NSApp.modalWindow == nil else {
             throw InspectorError.unavailable("Finish reviewing the current dialog first.")

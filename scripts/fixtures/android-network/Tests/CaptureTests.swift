@@ -21,6 +21,13 @@ private struct ResultState: Decodable {
     let memory_mb: Double?
     let fps: Double?
     let warming_up: Bool?
+    let curl_host: String?
+    let curl_ids: [Int]?
+    let curl_seconds: Int?
+    let method: String?
+    let url: String?
+    let headers: [String: String]?
+    let redacted: Bool?
 }
 
 private enum TestError: Error {
@@ -63,8 +70,12 @@ private struct Session {
         let command = DebugAction(name: name, payload: input)
         guard case .debugResult(let reply) = try await send(.debugAction(command), id: 2),
               reply.name == name else { throw TestError.malformedReply }
-        for marker in ["fixture-query", "fixture-header", "fixture-value", "fixture-mock"] {
-            XCTAssertFalse(reply.payload.contains(marker), "A private fixture value appeared in the trace.")
+        // Query and request headers may appear only in the explicit export.
+        // The response and the simulated body must stay private in every reply.
+        let forbidden = ["fixture-value", "fixture-mock"]
+            + (name == "export_curl" ? [] : ["fixture-query", "fixture-header"])
+        for marker in forbidden {
+            XCTAssertFalse(reply.payload.contains(marker), "Unexpected private fixture value in \(name).")
         }
         let state = try JSONDecoder().decode(ResultState.self, from: Data(reply.payload.utf8))
         if let message = state.error { throw TestError.unavailable(message) }
@@ -132,6 +143,7 @@ final class CaptureTests: XCTestCase {
             XCTAssertEqual(history.events?.prefix(34).map(\.id), initial.map(\.id))
             try await session.action("trace_clear")
             try await session.action("trace_pause", #"{"paused":false,"inspect_json":true}"#)
+            try await session.action("curl_capture", #"{"enabled":true,"host":"127.0.0.1","ttl_seconds":30}"#)
             try await session.action("mock_set", #"""
                 {"method":"GET","host":"127.0.0.1","path":"/orders","status":429,
                  "rule_id":"test1","body":"{\"x\":\"fixture-mock\"}","delay_ms":75,"once":true}
@@ -147,6 +159,22 @@ final class CaptureTests: XCTestCase {
                 $0.contains { $0.id > intercepted.id && $0.path == "/orders" && $0.status == 200 }
             }
             XCTAssertEqual(resumed.filter(\.mocked).count, 1)
+            let state = try await session.action("trace_read")
+            XCTAssertEqual(state.curl_host, "127.0.0.1")
+            XCTAssertGreaterThan(try XCTUnwrap(state.curl_seconds), 0)
+            let ids = try XCTUnwrap(state.curl_ids)
+            let real = try XCTUnwrap(resumed.first { $0.id > intercepted.id && $0.path == "/orders" && $0.status == 200 })
+            XCTAssertTrue(ids.contains(real.id))
+            XCTAssertTrue(ids.contains(intercepted.id))
+            XCTAssertFalse(resumed.contains { $0.path == "/platform/orders" && ids.contains($0.id) })
+            let exported = try await session.action("export_curl", "{\"id\":\(real.id)}")
+            XCTAssertEqual(exported.method, "GET")
+            XCTAssertEqual(exported.redacted, false)
+            XCTAssertEqual(exported.headers?["X-Test"], "fixture-header")
+            XCTAssertTrue(try XCTUnwrap(exported.url).hasSuffix("/orders?test=fixture-query"))
+            try await session.action("curl_capture", #"{"enabled":false}"#)
+            let erased = try await session.action("trace_read")
+            XCTAssertNil(erased.curl_ids)
             let vitals = try await session.action("telemetry")
             XCTAssertEqual(vitals.warming_up, false)
             XCTAssertGreaterThan(try XCTUnwrap(vitals.memory_mb), 0)

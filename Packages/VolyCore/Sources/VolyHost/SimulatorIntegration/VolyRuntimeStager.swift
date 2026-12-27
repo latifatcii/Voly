@@ -65,7 +65,7 @@ public struct VolyRuntimeStager: Sendable {
         let agent = directory.appendingPathComponent(Self.agentFileName)
         let bridge = directory.appendingPathComponent(Self.bridgeFileName)
 
-        if !fm.fileExists(atPath: agent.path) || !fm.fileExists(atPath: bridge.path) {
+        if (try? Data(contentsOf: agent)) != agentData || (try? Data(contentsOf: bridge)) != bridgeData {
             // Build in a sibling directory and rename into place so a
             // half-written dylib is never visible at the final path.
             let scratch = runtimeRoot.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)

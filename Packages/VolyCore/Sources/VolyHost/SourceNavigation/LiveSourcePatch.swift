@@ -66,13 +66,20 @@ public struct LiveSourcePatch: Sendable {
         source.substring(to: offset).reduce(1) { $1.isNewline ? $0 + 1 : $0 }
     }
 
-    /// Restrict matching to files Voly's usual source resolver already found.
+    /// Resolve a literal identifier before deciding whether file names are
+    /// ambiguous. A controller and the view it configures can live separately.
     public static func refine(_ lookup: SourceLookup, identifier: String?) -> SourceLookup {
         guard let identifier, let pattern = identifierPattern(identifier) else { return lookup }
+        return refine(lookup, identifier: identifier, pattern: pattern, extensions: ["swift", "xml", "kt", "java"])
+    }
+
+    private static func refine(_ lookup: SourceLookup, identifier: String, pattern: String,
+                               extensions: Set<String>) -> SourceLookup {
         var hits = [SourceLocation]()
         var seen: Set<String> = []
-        for location in lookup.locations where seen.insert(location.path).inserted {
-            guard let (_, text) = load(location.path) else { continue }
+        func inspect(_ location: SourceLocation) {
+            guard seen.insert(location.path).inserted, let (_, text) = load(location.path),
+                  text.contains(identifier) else { return }
             for hit in find(pattern, in: text).prefix(10) {
                 let line = lineNumber(hit.range.location, in: text as NSString)
                 if hits.last?.path == location.path, hits.last?.line == line { continue }
@@ -82,74 +89,138 @@ public struct LiveSourcePatch: Sendable {
                 ))
             }
         }
+        lookup.locations.forEach(inspect)
+        if hits.isEmpty, !lookup.locations.isEmpty {
+            guard let files = VolySourceNavigator.moduleFiles(near: lookup.locations, extensions: extensions) else {
+                return SourceLookup(locations: lookup.locations,
+                                    note: "The project search was too broad. Check the exact identifier in the IDE.")
+            }
+            for path in files {
+                guard !Task.isCancelled else { return lookup }
+                inspect(SourceLocation(className: (path as NSString).lastPathComponent, moduleName: nil, role: nil,
+                                       path: path, line: nil, lineOrigin: .fileOnly, method: .project))
+            }
+        }
         guard !hits.isEmpty else { return lookup }
         return SourceLookup(locations: hits, note: hits.count == 1
             ? "Matched the identifier \(identifier)." : "Several lines use the identifier \(identifier).")
     }
 
-    /// Only replace an exact, unambiguous numeric or boolean literal. Anything more
-    /// complex gets a source location and instructions to review it in the IDE.
-    public static func prepare(_ edit: LiveEdit, in lookup: SourceLookup) -> LiveSourcePatch? {
-        let isDimension: Bool
-        if case let .property(.custom, name) = edit.target {
-            isDimension = ["layout_width", "layout_height"].contains(name)
+    struct Review {
+        let lookup: SourceLookup
+        let choices: [LiveSourcePatch]
+        let guidance: String?
+        var unique: LiveSourcePatch? { choices.count == 1 ? choices.first : nil }
+    }
+
+    static func review(_ edit: LiveEdit, in source: SourceLookup) -> Review {
+        var lookup = source
+        func manual(_ message: String) -> Review {
+            Review(lookup: lookup, choices: [], guidance: message)
+        }
+        guard !source.locations.isEmpty else {
+            return manual("No local source file was found. Check out the matching project on this Mac, enable Spotlight indexing for it and rebuild with debug symbols.")
+        }
+        if case .constant(_, let label?) = edit.target, !["layout_width", "layout_height"].contains(label) {
+            guard let pattern = constraintPattern(label) else { return manual("Check the constraint identifier in the IDE.") }
+            lookup = refine(source, identifier: label, pattern: pattern, extensions: ["swift"])
         } else {
+            lookup = refine(source, identifier: edit.identifier)
+        }
+        let isDimension: Bool
+        switch edit.target {
+        case .priority:
+            return manual("Constraint priorities require manual editing in the IDE.")
+        case .constant(_, nil):
+            return manual("This constraint has no identifier. Check its constant in the owning view or controller.")
+        case .property(.custom, let name):
+            isDimension = ["layout_width", "layout_height"].contains(name)
+        default:
             isDimension = false
         }
         guard let original = literal(edit.oldValue, dimension: isDimension),
-              let replacement = literal(edit.newValue, dimension: isDimension),
-              !lookup.isAmbiguous, !lookup.locations.isEmpty else { return nil }
+              let replacement = literal(edit.newValue, dimension: isDimension) else {
+            return manual("Only numeric and boolean literals and Android dp dimensions can be proposed. Edit this value in the IDE.")
+        }
+        guard lookup.locations.contains(where: { $0.lineOrigin == .identifier }) else {
+            if case .property = edit.target, edit.identifier?.isEmpty != false {
+                return manual("This view has no stable identifier. Locate it in its owner or assign an accessibility identifier or Android resource ID.")
+            }
+            return manual("No matching literal identifier was found. Check the view or constraint identifier and the local checkout.")
+        }
+        let choices = patches(edit, in: lookup, isDimension: isDimension, original: original, replacement: replacement)
+        guard !choices.isEmpty else {
+            return manual("Check that the identifier occurs once per file and that the previous value is an explicit literal. Computed values and repeated assignments require manual review.")
+        }
+        return Review(lookup: lookup, choices: choices, guidance: choices.count > 1
+            ? "Choose the matching file in Voly, then review the exact change." : nil)
+    }
+
+    private static func constraintPattern(_ label: String) -> String? {
+        guard !label.isEmpty, label.utf8.count <= 200, !label.contains(where: \.isNewline) else { return nil }
+        return #"\.with\(\s*identifier:\s*""# + NSRegularExpression.escapedPattern(for: label) + #""\s*\)"#
+    }
+
+    /// A programmatic caller only gets a single unambiguous literal. Multiple
+    /// independently valid files require a local choice before the diff review.
+    public static func prepare(_ edit: LiveEdit, in lookup: SourceLookup) -> LiveSourcePatch? {
+        review(edit, in: lookup).unique
+    }
+
+    private static func patches(_ edit: LiveEdit, in lookup: SourceLookup, isDimension: Bool,
+                                original: String, replacement: String) -> [LiveSourcePatch] {
         var candidates = [LiveSourcePatch]()
         var seen: Set<String> = []
-        var foundAnchor = false
+        let value = NSRegularExpression.escapedPattern(for: original)
         for location in lookup.locations where seen.insert(location.path).inserted {
             guard let (url, text) = load(location.path) else { continue }
-            let value = NSRegularExpression.escapedPattern(for: original)
             let matches: [NSTextCheckingResult]
+            // Match 1, 1.0 and 1.00 for a Swift Double, without rounding or
+            // matching the prefix of a different number.
+            var swiftValue = value
+            if case .double = edit.oldValue, !original.contains("e") {
+                swiftValue += original.contains(".") ? "0*" : #"(?:\.0+)?"#
+            }
             switch edit.target {
             case .constant(_, let label?) where url.pathExtension == "swift":
-                guard !label.isEmpty, label.utf8.count <= 200, !label.contains(where: \.isNewline) else { continue }
-                let id = NSRegularExpression.escapedPattern(for: label)
-                let suffix = #"\.with\(\s*identifier:\s*""# + id + #""\s*\)"#
+                guard let suffix = constraintPattern(label) else { continue }
                 let anchors = find(suffix, in: text)
                 guard !anchors.isEmpty else { continue }
-                guard !foundAnchor, anchors.count == 1 else { return nil }
-                foundAnchor = true
+                guard anchors.count == 1 else { return [] }
                 let pattern = #"^[ \t]*[\w.]+Anchor\.constraint\([^\n)]*?(?:Constant|constant):[ \t]*("#
-                    + value + #")[ \t]*\)"# + suffix + #",?[ \t]*$"#
+                    + swiftValue + #")[ \t]*\)"# + suffix + #",?[ \t]*$"#
                 matches = find(pattern, in: text)
             case let .property(scope, property) where url.pathExtension == "swift" && !isDimension:
                 guard let id = edit.identifier, let identifier = identifierPattern(id),
                       property.range(of: #"^[a-zA-Z_][a-zA-Z0-9_]*$"#, options: .regularExpression) != nil else { continue }
-                let anchors = find(#"^[ \t]*(\w+)\."# + identifier + #"[ \t]*$"#, in: text)
+                let anchors = find(#"^[ \t]*((?:self\.)?\w+)\."# + identifier + #"[ \t]*$"#, in: text)
                 guard !anchors.isEmpty else { continue }
-                guard !foundAnchor, anchors.count == 1 else { return nil }
-                foundAnchor = true
+                guard anchors.count == 1 else { return [] }
                 let variable = (text as NSString).substring(with: anchors[0].range(at: 1))
                 let prefix = variable + (scope == .layer ? ".layer." : ".") + property
-                let pattern = #"^[ \t]*"# + NSRegularExpression.escapedPattern(for: prefix)
-                    + #"[ \t]*=[ \t]*("# + value + #")[ \t]*$"#
+                let assignment = #"^[ \t]*"# + NSRegularExpression.escapedPattern(for: prefix) + #"[ \t]*=(?!=)"#
+                guard find(assignment, in: text).count <= 1 else { return [] }
+                let pattern = assignment + #"[ \t]*("# + swiftValue + #")[ \t]*$"#
                 matches = find(pattern, in: text)
             case .constant(_, let dimension?) where url.pathExtension == "xml" && ["layout_width", "layout_height"].contains(dimension),
                  .property(.custom, let dimension) where url.pathExtension == "xml" && isDimension:
                 guard let id = edit.identifier, let identifier = identifierPattern(id) else { continue }
                 let tags = find(#"<[\w.]+\b[^<>]*"# + identifier + #"[^<>]*>"#, in: text)
                 guard !tags.isEmpty else { continue }
-                guard !foundAnchor, tags.count == 1, replacement != "0", !replacement.hasPrefix("-") else { return nil }
-                foundAnchor = true
+                guard tags.count == 1, replacement != "0", !replacement.hasPrefix("-") else { return [] }
                 let attr = #"\bandroid:"# + dimension + #"\s*=\s*"("# + value + #")dp""#
                 matches = find(attr, in: text).filter { NSLocationInRange($0.range.location, tags[0].range) }
             default: continue
             }
             guard !matches.isEmpty else { continue }
-            guard matches.count == 1 else { return nil }
+            guard matches.count == 1, candidates.count < 8 else { return [] }
             let match = matches[0].range(at: 1)
             let ns = text as NSString
             let change = ns.replacingCharacters(in: match, with: replacement)
             // Inline XML sometimes includes input values. Only show the changed attribute.
             let line = url.pathExtension == "xml" ? matches[0].range : ns.lineRange(for: match)
             let old = ns.substring(with: line).trimmingCharacters(in: .newlines)
-            guard old.utf8.count <= 400 else { return nil }
+            guard old.utf8.count <= 400 else { return [] }
             let new = (change as NSString).substring(with: NSRange(
                 location: line.location, length: line.length - match.length + replacement.utf16.count
             )).trimmingCharacters(in: .newlines)
@@ -158,6 +229,6 @@ public struct LiveSourcePatch: Sendable {
                 original: Data(text.utf8), replacement: Data(change.utf8)
             ))
         }
-        return candidates.count == 1 ? candidates[0] : nil
+        return candidates
     }
 }

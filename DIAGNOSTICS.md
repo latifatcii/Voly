@@ -6,7 +6,7 @@ Use a test build and a test account. Voly loads its own simulator agent. No appl
 
 1. Start Voly and the simulator or emulator. Select your app in **Simulators**. The Android target must be debuggable and allow the platform debug agent.
 2. Press **⌘K**, search for **Network** and select **Requests**. Voly leaves pick mode when you switch to an interactive test panel.
-3. Choose **Capture launch**. This terminates the selected process, discards its in-memory state and starts a new process. On Android Voly resolves a launcher activity in the selected package and asks ART to load the agent at startup. An ordinary attachment to an existing process cannot recover earlier calls.
+3. Choose **Capture launch**. This terminates the selected process, discards its in-memory state and starts a new process. On iOS Voly checks the new PID, bundle, simulator, handshake and network observer before reporting success. If the app is running without an agent, select **Simulators → Relaunch… → Capture launch**. An MCP client can call `capture_launch` with the exact `bundle_id` and `simulator` UDID from `list_apps`, omitting `app`. This recovery path is limited to a running, uninstrumented simulator app. On Android Voly resolves a launcher activity in the selected package and asks ART to load the agent at startup. An ordinary attachment to an existing process cannot recover earlier calls.
 4. Interact with the app. Search by host or path, or combine terms such as `method:GET status:>=400 slow:>300ms`. Select a row to inspect timing, status, route or supported JSON structure. **Insights** summarizes the current filter. A repeated route can represent legitimate polling or different inputs.
 
 | Transport | Observation | Simulation |
@@ -19,7 +19,28 @@ Traffic from other processes, WebKit, WebView, Cronet, background sessions, dire
 
 The process buffers 512 completed events. The visible panel drains pages of up to 200 and retains up to 5,000 events while open. It reports gaps and evictions. Reopening the panel starts with what the process still has. `trace_read` defaults to the newest page. For ordered export, pass `after: 0`, then use the returned `cursor` as the next exclusive `after`. Compare `dropped`, `cleared_through` and event IDs. A new process starts a new sequence. Re-select the handle from `list_apps` after launching. Pausing capture intentionally omits events and does not remove active simulations.
 
-Voly omits query strings, request bodies, headers and response values. Route masking is heuristic. Hostnames, route names, custom drawings, logs and JSON keys can still contain private information. To disable network inspection for one injected iOS launch, set `VOLY_DISABLE_NETWORK=1` in the app's launch environment.
+The normal trace omits query strings, request bodies, headers and response values. On iOS, an internal URLProtocol marker relates a forwarding task to the original request without sending a header. Independent requests to the same URL and real retries are separate events. A transport that recreates a request without its metadata can still break this relationship. Route masking is heuristic. Hostnames, route names, custom drawings, logs and JSON keys can still contain private information. To disable network inspection for one injected iOS launch, set `VOLY_DISABLE_NETWORK=1` in the app's launch environment.
+
+## Copy a request as cURL
+
+1. In **Network → Requests** select a row, choose **Capture cURL…** and confirm the exact host. Capture covers new requests for 60 seconds. A previous request cannot be reconstructed from its summary.
+2. Repeat the interaction, such as opening a banner. Select the new request and choose **Copy cURL**. Voly places a shell-quoted command on the clipboard. It never runs that command.
+3. Review the result before sharing or running it. It may still contain personal data. **Stop & erase**, pause, clear, changing the capture host, process exit or expiry discards the in-app buffer. Clipboard contents and responses already returned to an MCP client have their own lifetimes.
+
+The buffer holds the most recent 20 requests started for one exact hostname, across ports. Voly preserves the request method, the app's URL with query parameters, available application headers and supported inline JSON or form bodies. The URL limit is 8 KiB. The header and body limits are 16 KiB each. Credentials in URL user info, cookies, authorization headers and recognized secret fields are removed or replaced. Filtering is heuristic. Transport-added headers, redirects and credentials may differ on replay. An authenticated request may therefore need fresh test credentials supplied outside Voly.
+
+Supported sources are injected iOS Simulator URLSession tasks and compatible Android Emulator OkHttp calls. Voly skips Android platform cache callbacks and rejects unsupported exports such as file uploads, streams, custom bodies or binary data. Android header names must be unique. No stream is consumed to assemble a command.
+
+For MCP, grant **Network summaries** and **cURL request export** for this Voly session. Starting or stopping a capture also requires full write access. Use a test account and send the following tool calls in order, substituting the current app and event ID.
+
+| Tool | Example arguments |
+| --- | --- |
+| `curl_capture` | `{"app":"local.voly.EarlyNetwork","host":"127.0.0.1","enabled":true,"ttl_seconds":60}` |
+| `trace_read` | `{"app":"local.voly.EarlyNetwork"}` after repeating the interaction. Choose an ID from `curl_ids`. |
+| `export_curl` | `{"app":"local.voly.EarlyNetwork","id":6}` returns `command` and `redacted`. |
+| `curl_capture` | `{"app":"local.voly.EarlyNetwork","enabled":false}` |
+
+The lifetime is 1–300 seconds. The ordinary summary, analytics and history of agent tool names do not contain the exported request.
 
 ## Test a failure and verify its UI
 
@@ -62,7 +83,7 @@ Enable **JSON** or call `trace_pause` with `{"paused":false,"inspect_json":true}
 - **Console** shows recent logs for the selected process. Filtering suppresses some sensitive patterns. Review the remaining lines before sharing.
 - **Design** compares a local PNG of the same aspect ratio. Use overlay opacity, grid, channel tolerance, and top or bottom exclusion percentages. Pink pixels mark changes at a working resolution capped at 1,600 pixels on the longest side. The first changed area is mapped to a nearby view in a fresh tree when available. This mapping can be approximate on animated screens. The comparison image is unmasked.
 - **Report** saves a standalone HTML file with reproduction notes, measurements and a masked image. Add IDs of sensitive views. Review images, drawn text and notes before sharing. The screenshot and audit are sequential samples. A matrix row's **Report** button reruns that condition and captures before restoration. MCP clients can pass `issue_report:true` for one variant in `run_ui_matrix` without raw thumbnails. Share only the reviewed HTML.
-- **Device Controls** includes display overrides, supported permissions, routes, launch arguments and short recordings. Recording captures the full display without masking. Device changes can persist across apps. See [device controls and CI checks](AUDITS.md) for platform limits and restoration behavior.
+- **Device Controls** includes display overrides, supported permissions, routes, launch arguments and short recordings. Recording captures one full display without masking. On iPhone Duo the default is `primary`. Select the second screen or pass `display:"primary-1"` to `device_control` with `action:"record"`. The requested screen must be active and displaying content. Android accepts a physical display ID as a decimal string. Device changes can persist across apps. See [device controls and CI checks](AUDITS.md) for platform limits and restoration behavior.
 - **URL Tester** can save test links without query strings, credentials or fragments for this Voly session. Supply an optional destination identifier to check the selected app after opening a URL.
 
 ## Agent permissions
@@ -72,6 +93,7 @@ Voly exposes the same diagnostics through its existing MCP server. Open **Diagno
 | Grant | Tools |
 | --- | --- |
 | Network summaries | `trace_read`, `wait_for_request` and session contracts. Contract writes require editing access. |
+| cURL request export | `curl_capture`, `export_curl`. Requires Network summaries. Changing capture also requires full write access. |
 | Network simulation | `trace_pause`, `trace_clear`, `mock_set`, `mock_clear`, `throttle`, `run_scenario`. Also requires summaries and full write access. |
 | Simulator controls | `device_control`, display-changing matrices and session favorites. `capture_launch` requires this, summaries and full write access. |
 | Performance metrics | `performance_sample` |
@@ -84,4 +106,4 @@ Use dedicated simulators or emulators. The fixtures do not link a Voly SDK.
 
 - Follow [the iOS fixture instructions](scripts/fixtures/ios-network/README.md) to compare five startup tasks with the loopback server log.
 - `VOLY_ANDROID_NETWORK_TEST=1 scripts/android-network-test.sh emulator-5554` builds a temporary Android fixture, checks 34 startup and concurrent requests, reconnects, checks a one-shot rule and removes its test installation. It refuses to overwrite an existing fixture. `--build-only` skips device operations.
-- `scripts/diagnostics-test.py` runs a real stdio MCP regression against the foreground fixtures. Start a Debug Voly with a fresh `VOLY_SUPPORT_DIRECTORY`, `VOLY_SCRIPTED_RUN=1`, `VOLY_DIAGNOSTICS_TESTS=1`, `VOLY_SCRIPTED_SIMULATORS` set to the selected identifiers, and `VOLY_SCRIPTED_APPS` set to the comma-separated fixture names. Export `VOLY` as the full path to the built Voly executable. Run the script in that environment with one fixture bundle ID as an argument or both fixtures available. Optional `VOLY_TEST_VARIANTS=1`, `VOLY_TEST_LAUNCH_ARGS=1` and `VOLY_TEST_RECORDING=1` exercise system display changes with restoration, startup arguments and two-second display capture. The test removes its own movie after checking it.
+- `scripts/diagnostics-test.py` runs a real stdio MCP regression against the foreground fixtures. Start a Debug Voly with a fresh `VOLY_SUPPORT_DIRECTORY`, `VOLY_SCRIPTED_RUN=1`, `VOLY_DIAGNOSTICS_TESTS=1`, `VOLY_SCRIPTED_SIMULATORS` set to the selected identifiers, and `VOLY_SCRIPTED_APPS` set to the comma-separated fixture names. Export `VOLY` as the full path to the built Voly executable. Run the script in that environment with one fixture bundle ID as an argument or both fixtures available. Optional `VOLY_TEST_VARIANTS=1`, `VOLY_TEST_LAUNCH_ARGS=1` and `VOLY_TEST_RECORDING=1` exercise system display changes with restoration, startup arguments and two-second display capture. Add `VOLY_TEST_DUO=1` for the second display. With `ffprobe` installed the test verifies video tracks and iOS duration. The test removes its own movie after checking it. For two isolated iOS simulators running the same fresh fixture, set both UDIDs, use only the iOS fixture argument and enable `VOLY_TEST_TWO_IOS=1` to verify that each restart leaves the other process and its trace intact. To exercise recovery, launch the iOS fixture before the scripted host, set its UDID first in the simulator list and use `VOLY_TEST_UNATTACHED=1`.

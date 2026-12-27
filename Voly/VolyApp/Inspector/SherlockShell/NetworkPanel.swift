@@ -19,6 +19,7 @@ struct NetworkPanel: View {
     @State private var warning = ""
     @State private var running = false
     @State private var confirm = false
+    @State private var exportHost: String?
     @State private var rule = MockForm()
     @State private var contract: JSONValue?
     @State private var search = ""
@@ -41,6 +42,14 @@ struct NetworkPanel: View {
             Picker("Network", selection: $page) {
                 ForEach(NetworkPage.allCases, id: \.self) { Text($0.rawValue) }
             }.labelsHidden().pickerStyle(.segmented)
+            if let host = data["curl_host"]?.stringValue {
+                HStack {
+                    Image(systemName: "timer").foregroundStyle(VolyTheme.warning)
+                    Text("cURL · \(host) · \(data["curl_seconds"]?.intValue ?? 0)s").lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("Stop & erase") { run("curl_capture", ["enabled": false]) }.disabled(running)
+                }.font(VolyTheme.small)
+            }
             if !warning.isEmpty { notice(warning, VolyTheme.warning) }
             if history.missed > 0 || history.evicted > 0 {
                 notice("\(history.missed) expired before retrieval · \(history.evicted) older events removed from this panel.", VolyTheme.warning)
@@ -67,6 +76,16 @@ struct NetworkPanel: View {
         .padding(10).buttonStyle(VolyTextButtonStyle()).controlSize(.small)
         .confirmationDialog("Restart the selected debug app? Its current state may be lost.", isPresented: $confirm) {
             Button("Restart and capture", role: .destructive) { run("capture_launch") }
+        }
+        .alert("Capture requests for \(exportHost ?? "")?", isPresented: Binding(
+            get: { exportHost != nil }, set: { if !$0 { exportHost = nil } }
+        ), presenting: exportHost) { host in
+            Button("Capture for 60s") {
+                run("curl_capture", ["enabled": true, "host": .string(host), "ttl_seconds": 60])
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Repeat the action to capture up to 20 new requests. URLs, headers and JSON or form data stay in app memory for 60 seconds. Known secrets are filtered. Other personal data may remain. Starting a new capture erases the previous one.")
         }
         .task {
             #if DEBUG
@@ -197,6 +216,19 @@ struct NetworkPanel: View {
                 Button { selection = nil } label: { Image(systemName: "xmark") }
             }
             Text(NetworkAnalysis.route(event)).font(VolyTheme.code()).textSelection(.enabled)
+            if let host = event["host"]?.stringValue, let id = event["id"] {
+                HStack(spacing: 8) {
+                    if data["curl_ids"]?.arrayValue?.contains(id) == true {
+                        Button("Copy cURL") { run("export_curl", ["id": id]) }
+                        Text("Review before sharing. May include private data.").foregroundStyle(VolyTheme.warning)
+                    } else if data["curl_host"]?.stringValue == host {
+                        Text("Repeat the action and select the new request to copy cURL.").foregroundStyle(VolyTheme.dim)
+                    } else {
+                        Button("Capture cURL…") { exportHost = host }.disabled(paused)
+                        Text(paused ? "Resume recording first." : "New requests to this host only").foregroundStyle(VolyTheme.dim)
+                    }
+                }.font(VolyTheme.small).disabled(running)
+            }
             if let error = event["error"]?.stringValue { Text(error).foregroundStyle(VolyTheme.danger) }
             if let raw = event["shape"], let id = event["id"] {
                 HStack {
@@ -377,11 +409,21 @@ struct NetworkPanel: View {
 
     private func run(_ action: String, _ args: [String: JSONValue] = [:]) {
         guard !running else { return }
+        let peer = session.state.activePeerID
         running = true; message = action == "run_scenario" ? "Waiting for the simulated response and visible element…" : ""
         Task {
             defer { running = false }
             do {
                 let result = try await session.runInspectorTool(action, args)
+                if action == "export_curl", let command = result.structuredContent?["command"]?.stringValue {
+                    guard peer == session.state.activePeerID, args["id"]?.intValue == selection else { return }
+                    NSPasteboard.general.clearContents()
+                    if NSPasteboard.general.setString(command, forType: .string) {
+                        message = result.structuredContent?["redacted"] == true
+                            ? "Copied cURL with sensitive fields filtered. Review before sharing."
+                            : "Copied cURL. Review before sharing."
+                    } else { message = "Could not copy the command." }
+                }
                 if action == "response_contract" { contract = result.structuredContent }
                 if ["run_scenario","response_contract","capture_launch"].contains(action) { message = result.text }
                 if action != "capture_launch" { await refresh() }

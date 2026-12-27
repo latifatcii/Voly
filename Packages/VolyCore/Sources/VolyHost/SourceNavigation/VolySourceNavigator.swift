@@ -24,6 +24,8 @@ public struct SourceLocation: Equatable, Sendable, Identifiable {
         case debugInfo
         /// File found by name through Spotlight; no debug info involved.
         case spotlight
+        /// Matched a stable identifier in the resolved file's local module.
+        case project
     }
 
     public let className: String
@@ -98,6 +100,68 @@ public struct VolySourceNavigator: Sendable {
     }
 
     // MARK: - Resolve
+
+    /// Views are often configured in a different file from their controller.
+    /// Only search a module anchored by an already resolved source file. No
+    /// caller-provided roots or unrestricted home-directory searches.
+    static func moduleFiles(near locations: [SourceLocation], extensions: Set<String>) -> [String]? {
+        let fm = FileManager.default
+        let excluded: Set<String> = [
+            "DerivedData", "build", "Pods", "Carthage", "node_modules", "SourcePackages",
+            "generated", "vendor", "Tests", "UITests"
+        ]
+        func module(of location: SourceLocation) -> URL? {
+            let url = URL(fileURLWithPath: location.path).standardizedFileURL
+            // A same-named Swift file found by Spotlight alone is not proof
+            // its entire checkout belongs to this app. Android has no DWARF
+            // and its resolver identifies a package under a Gradle source set.
+            let gradleSource = ["kt", "java", "xml"].contains(url.pathExtension) && url.pathComponents.contains("src")
+            guard location.method == .debugInfo || gradleSource,
+                  url.path == url.resolvingSymlinksInPath().path,
+                  ["swift", "m", "mm", "xml", "kt", "java"].contains(url.pathExtension),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                  !url.pathComponents.contains(where: { excluded.contains($0) || $0.hasPrefix(".") }) else { return nil }
+            var parent = url.deletingLastPathComponent()
+            for _ in 0..<10 {
+                guard parent.pathComponents.count >= 4, parent != fm.homeDirectoryForCurrentUser else { return nil }
+                let names = (try? fm.contentsOfDirectory(atPath: parent.path)) ?? []
+                if names.contains("Package.swift") || names.contains("build.gradle") ||
+                    names.contains("build.gradle.kts") || names.contains(where: { $0.hasSuffix(".xcodeproj") }) {
+                    return parent
+                }
+                parent.deleteLastPathComponent()
+            }
+            return nil
+        }
+        let roots = Set(locations.compactMap(module))
+        guard roots.count <= 3 else { return nil }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
+        var seen = Set<String>()
+        var bytes = 0, visited = 0
+        for root in roots {
+            guard let files = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                                            options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return nil }
+            for case let url as URL in files {
+                visited += 1
+                // Never present a single result from a truncated search as unique.
+                guard visited <= 8_000, !Task.isCancelled else { return nil }
+                guard let values = try? url.resourceValues(forKeys: keys), values.isSymbolicLink != true,
+                      !excluded.contains(url.lastPathComponent) else { files.skipDescendants(); continue }
+                if values.isDirectory == true {
+                    if url.lastPathComponent.hasSuffix("Tests") ||
+                        ["Package.swift", "build.gradle", "build.gradle.kts"].contains(where: {
+                            fm.fileExists(atPath: url.appendingPathComponent($0).path)
+                        }) { files.skipDescendants() }
+                    continue
+                }
+                guard values.isRegularFile == true, extensions.contains(url.pathExtension),
+                      let size = values.fileSize, size <= 2_000_000, seen.insert(url.path).inserted else { continue }
+                bytes += size
+                guard bytes <= 24_000_000, seen.count <= 1_500 else { return nil }
+            }
+        }
+        return seen.sorted()
+    }
 
     public func resolve(_ info: SourceInfo) async -> SourceLookup {
         // An Android app has no debug info to ask; its classes are found by name.

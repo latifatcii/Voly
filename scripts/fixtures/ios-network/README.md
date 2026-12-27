@@ -17,6 +17,8 @@ This standalone UIKit app links only Apple frameworks. It exercises the injected
 
 For a simulation check, install a one-shot rule for `GET 127.0.0.1 /orders` with status 502 and 150 ms of delay. Tap **Request /orders** twice. Expect one delayed synthetic 502 and one real 200, with exactly one new entry in the server log. The button and response label have accessibility identifiers `request-orders` and `network-log`.
 
+For an export check, select the host, choose **Capture cURL…**, then tap **POST /orders**. Check that **Copy cURL** contains the demo query, X-Demo header, count and the quoted surname. The fake authorization value and JSON token must be absent. Verify one 201 row and one POST in the server log. Add a one-shot 503 for the same POST and repeat. Only one mock row should appear, and the server count should stay unchanged. Select **Stop & erase** and confirm the earlier command is unavailable.
+
 For schema checks, enable JSON key inspection before the request. A real callback response should show `{"test":"string"}`. Turning inspection off clears retained key names. For an opt-out check, launch with `VOLY_DISABLE_NETWORK=1` and confirm hierarchy inspection still works while network commands report the disabled feature.
 
 Clear test rules and throttling, restore the previous simulator integration setting, then stop the server with Control-C.

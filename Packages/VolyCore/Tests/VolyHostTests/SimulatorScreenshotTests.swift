@@ -92,8 +92,12 @@ final class SimulatorScreenshotTests: XCTestCase {
         final class FakeSimctl: ShellExecutor, @unchecked Sendable {
             var arguments: [String] = []
             var exitCode: Int32 = 0
+            var legacy = false
             func run(executable: URL, arguments: [String], environment: [String: String]?) async throws -> ShellResult {
                 self.arguments = arguments
+                if legacy, arguments.contains("--display=primary") {
+                    return ShellResult(exitCode: 1, stdout: Data(), stderr: Data("Invalid display, use internal or external".utf8))
+                }
                 if exitCode == 0, let path = arguments.last { try Data("png-bytes".utf8).write(to: URL(fileURLWithPath: path)) }
                 return ShellResult(exitCode: exitCode, stdout: Data(), stderr: Data("No devices are booted.\n".utf8))
             }
@@ -101,14 +105,19 @@ final class SimulatorScreenshotTests: XCTestCase {
         let shell = FakeSimctl()
         let data = try await SimulatorScreenshot(shell: shell).capturePNG(deviceUDID: "SIM-9")
         XCTAssertEqual(data, Data("png-bytes".utf8))
-        XCTAssertEqual(Array(shell.arguments.prefix(5)), ["simctl", "io", "SIM-9", "screenshot", "--type=png"])
+        XCTAssertEqual(Array(shell.arguments.dropLast()), ["simctl", "io", "SIM-9", "screenshot", "--type=png", "--display=primary"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: shell.arguments.last!), "temp file is cleaned up")
 
+        shell.legacy = true
+        _ = try await SimulatorScreenshot(shell: shell).capturePNG(deviceUDID: "SIM-9")
+        XCTAssertTrue(shell.arguments.contains("--display=internal"))
+        shell.legacy = false
         shell.exitCode = 164
         do {
             _ = try await SimulatorScreenshot(shell: shell).capturePNG(deviceUDID: "SIM-9")
             XCTFail("expected simctlFailed")
         } catch {
+            XCTAssertTrue(shell.arguments.contains("--display=primary"))
             XCTAssertEqual(
                 error as? SimulatorScreenshot.ScreenshotError,
                 .simctlFailed(code: 164, stderr: "No devices are booted.")

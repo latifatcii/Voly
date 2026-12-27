@@ -203,6 +203,7 @@ struct SelectionContextStrip: View {
         case (.debugInfo, .fileOnly): parts.append("file only")
         case (.spotlight, .fileOnly): parts.append("matched by file name, no line")
         case (.spotlight, _): parts.append("matched by file name")
+        case (.project, _): parts.append("matched in the local project")
         }
         return parts.joined(separator: ", ")
     }

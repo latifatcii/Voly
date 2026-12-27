@@ -1,4 +1,5 @@
 import XCTest
+import VolyProtocol
 @testable import VolyHost
 
 final class SimctlLauncherTests: XCTestCase {
@@ -71,5 +72,135 @@ final class SimctlLauncherTests: XCTestCase {
         } catch {
             XCTFail("wrong error: \(error)")
         }
+    }
+
+    func testLaunchPreservesDeveloperLibrariesAndReplacesStaleVolyCopies() async throws {
+        let shell = RecordingShell()
+        let launcher = SimctlLauncher(shell: shell, inheritedLibraries:
+            "/Tools/A.dylib:/old/VolyAgent.dylib::/Tools/B.dylib:/new/VolyAgent.dylib")
+        let xctest = "SIMCTL_CHILD_XCTestBundleInjectPath"
+        _ = try await launcher.launch(deviceUDID: "D", bundleIdentifier: "com.test.App",
+            dylibPath: URL(fileURLWithPath: "/new/VolyAgent.dylib"),
+            additionalEnvironment: [xctest: "/Tests/AppTests.xctest"])
+        let env = try XCTUnwrap(shell.invocations.first?.environment)
+        XCTAssertEqual(env["SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"], "/Tools/A.dylib:/Tools/B.dylib:/new/VolyAgent.dylib")
+        XCTAssertEqual(env[xctest], "/Tests/AppTests.xctest")
+    }
+
+    func testLaunchHonorsExplicitChildSettings() async throws {
+        let shell = RecordingShell()
+        let launcher = SimctlLauncher(shell: shell, inheritedLibraries: "/inherited.dylib")
+        let key = "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"
+        _ = try await launcher.launch(deviceUDID: "D", bundleIdentifier: "com.test.App",
+            dylibPath: URL(fileURLWithPath: "/Voly Agent/VolyAgent.dylib"),
+            additionalEnvironment: [key: "/test.dylib", "SIMCTL_CHILD_VOLY_DISABLE_NETWORK": "1"])
+        XCTAssertEqual(shell.invocations.first?.environment?[key], "/test.dylib:/Voly Agent/VolyAgent.dylib")
+    }
+
+    func testOptOutAndExcludedAppsAreNotTerminated() async throws {
+        let shell = RecordingShell()
+        let launcher = SimctlLauncher(shell: shell)
+        for flag in ["VOLY_DISABLE", "VOLY_DISABLE_NETWORK", "VOLY_AGENT_ENABLED", "excluded", "sdk"] {
+            do {
+                _ = try await launcher.launch(deviceUDID: "D", bundleIdentifier: "com.test.App",
+                    dylibPath: URL(fileURLWithPath: "/agent"),
+                    additionalEnvironment: ["SIMCTL_CHILD_" + flag: "1"],
+                    arguments: flag == "sdk" ? ["--voly-agent-enabled"] : [],
+                    policy: InjectionPolicy(excludedBundleIDs: flag == "excluded" ? ["com.test.App"] : []),
+                    capture: true)
+                XCTFail("Expected an opt-out for \(flag)")
+            } catch SimctlLauncher.LauncherError.disabled { }
+        }
+        XCTAssertTrue(shell.invocations.isEmpty)
+    }
+
+    func testLaunchOnlyAcceptsPositivePIDFromRequestedBundle() async throws {
+        let shell = RecordingShell()
+        let launcher = SimctlLauncher(shell: shell)
+        func launch(_ output: String) async throws -> Int32 {
+            shell.stubbedStdout = output
+            return try await launcher.launch(deviceUDID: "D", bundleIdentifier: "com.test.App",
+                                             dylibPath: URL(fileURLWithPath: "/agent")).pid
+        }
+        let pid = try await launch("warning: 34\ncom.test.App: 123\nother: 900\n")
+        XCTAssertEqual(pid, 123)
+        for output in ["other: 900", "com.test.App: 0", "com.test.App: -1", "com.test.App: 9999999999999"] {
+            do {
+                _ = try await launch(output)
+                XCTFail("Accepted invalid PID from \(output)")
+            } catch SimctlLauncher.LauncherError.couldNotParsePid { }
+        }
+    }
+
+    private let launch = SimctlLauncher.LaunchResult(deviceUDID: "D", bundleIdentifier: "com.test.App", pid: 73)
+
+    func testHandshakeMustComeFromExactNewProcess() throws {
+        func agent(device: String = "D", bundle: String = "com.test.App", pid: Int32? = 73) -> HandshakeAccepted {
+            HandshakeAccepted(protocolVersion: 1, sessionID: UUID(), agentName: "Voly", agentVersion: "1",
+                              bundleIdentifier: bundle, processName: "App", pid: pid, simulatorUDID: device)
+        }
+        XCTAssertNoThrow(try launch.validate(agent()))
+        for wrong in [agent(device: "D2"), agent(bundle: "other"), agent(pid: 72), agent(pid: nil)] {
+            XCTAssertThrowsError(try launch.validate(wrong))
+        }
+    }
+
+    func testLaunchCaptureRequiresActiveTraceAndAcceptsAnEmptyTrace() throws {
+        func reply(_ payload: String) -> Response { .debugResult(DebugAction(name: "trace_read", payload: payload)) }
+        XCTAssertNoThrow(try launch.validateCapture(reply(#"{"paused":false,"observer_installed":true,"events":[]}"#)))
+        XCTAssertThrowsError(try launch.validateCapture(.ack))
+        for payload in [#"{"paused":true,"observer_installed":true,"events":[]}"#,
+                        #"{"paused":false,"observer_installed":false,"events":[]}"#,
+                        #"{"paused":false,"events":[]}"#, #"{"error":"disabled"}"#, "{}", "bad JSON"] {
+            XCTAssertThrowsError(try launch.validateCapture(reply(payload)))
+        }
+    }
+
+    @MainActor
+    func testConfirmationWaitsForDelayedAgent() async throws {
+        var attempts = 0
+        try await launch.confirm(replacing: 72, pollInterval: .milliseconds(1), isAlive: { $0 == 73 }) {
+            attempts += 1
+            return attempts == 3
+        }
+        XCTAssertEqual(attempts, 3)
+    }
+
+    @MainActor
+    func testConfirmationRejectsOldOrExitedProcess() async throws {
+        do {
+            try await launch.confirm(replacing: 73, isAlive: { _ in true }) { XCTFail(); return true }
+            XCTFail("Reused old PID")
+        } catch SimctlLauncher.LauncherError.sameProcess(73) { }
+        do {
+            try await launch.confirm(replacing: 72, isAlive: { _ in false }) { XCTFail(); return true }
+            XCTFail("Reported success after process exit")
+        } catch SimctlLauncher.LauncherError.processExited(73) { }
+    }
+
+    @MainActor
+    func testConfirmationTimesOutForMissingAndUnresponsiveAgents() async throws {
+        for stalled in [false, true] {
+            do {
+                try await launch.confirm(timeout: .milliseconds(20), isAlive: { _ in true }) {
+                    if stalled { try await Task.sleep(for: .seconds(30)) }
+                    return false
+                }
+                XCTFail("Reported successful capture without a handshake")
+            } catch SimctlLauncher.LauncherError.agentTimeout("com.test.App", 73) { }
+        }
+    }
+
+    @MainActor
+    func testCancelledConfirmationDoesNotReportSuccess() async throws {
+        let operation = Task { [launch] in
+            try await launch.confirm(isAlive: { _ in true }) { false }
+        }
+        await Task.yield()
+        operation.cancel()
+        do {
+            try await operation.value
+            XCTFail("Cancelled launch reported success")
+        } catch is CancellationError { }
     }
 }

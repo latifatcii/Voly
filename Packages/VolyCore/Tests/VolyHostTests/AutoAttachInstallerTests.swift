@@ -13,6 +13,7 @@ final class AutoAttachInstallerTests: XCTestCase {
         }
         nonisolated(unsafe) var invocations: [Invocation] = []
         nonisolated(unsafe) var stubbedStdout: [String: String] = [:]
+        nonisolated(unsafe) var nextGetenv: String?
         nonisolated(unsafe) var stubbedExit: Int32 = 0
 
         func run(
@@ -22,6 +23,7 @@ final class AutoAttachInstallerTests: XCTestCase {
             // stub key: "getenv:NAME" returns stdout; anything else returns empty.
             let key = arguments.count >= 2 ? "\(arguments[0]):\(arguments[1])" : arguments.joined(separator: ":")
             let stdout = stubbedStdout[key] ?? ""
+            if arguments.first == "getenv", let nextGetenv { stubbedStdout[key] = nextGetenv }
             return ShellResult(
                 exitCode: stubbedExit,
                 stdout: Data(stdout.utf8),
@@ -138,6 +140,28 @@ final class AutoAttachInstallerTests: XCTestCase {
         let removed = try await AutoAttachInstaller(bundledDylibPath: ourPath, shell: shell).removeLegacyInstall()
         XCTAssertFalse(removed)
         XCTAssertFalse(shell.invocations.contains { $0.arguments.first == "unsetenv" })
+    }
+
+    func test_removeLegacyInstall_never_edits_a_shared_list_or_foreign_namesake() async throws {
+        let foreign = "/Tools/Mercury.dylib:/Tools/Morpheus.dylib"
+        for value in [foreign + ":" + ourPath, ourPath + ":" + foreign,
+                      foreign + ":/old/Voly.app/Contents/Resources/VolyAgent.dylib",
+                      ":" + ourPath, "/Tools/VolyAgent.dylib"] {
+            let shell = RecordingShell()
+            shell.stubbedStdout = ["getenv:SIMCTL_CHILD_DYLD_INSERT_LIBRARIES": value + "\n"]
+            let removed = try await AutoAttachInstaller(bundledDylibPath: ourPath, shell: shell).removeLegacyInstall()
+            XCTAssertFalse(removed)
+            XCTAssertEqual(shell.invocations.map(\.arguments.first), ["getenv"])
+        }
+    }
+
+    func test_removeLegacyInstall_stops_if_another_tool_changed_the_value() async throws {
+        let shell = RecordingShell()
+        shell.stubbedStdout = ["getenv:SIMCTL_CHILD_DYLD_INSERT_LIBRARIES": ourPath]
+        shell.nextGetenv = "/Tools/Other.dylib:" + ourPath
+        let removed = try await AutoAttachInstaller(bundledDylibPath: ourPath, shell: shell).removeLegacyInstall()
+        XCTAssertFalse(removed)
+        XCTAssertEqual(shell.invocations.map(\.arguments.first), ["getenv", "getenv"])
     }
 
     func test_removeLegacyInstall_is_a_no_op_when_nothing_is_set() async throws {

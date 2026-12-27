@@ -11,6 +11,9 @@ app="$(mktemp -d)/EarlyNetwork.app"
 mkdir "$app"
 cp "$root/Info.plist" "$app/Info.plist"
 plutil -insert LoopbackPort -integer "$port" "$app/Info.plist"
+if [[ "${VOLY_TEST_FORCE_LIGHT:-0}" == 1 ]]; then
+    plutil -insert FixtureForceLight -bool true "$app/Info.plist"
+fi
 xcrun --sdk iphonesimulator swiftc -swift-version 6 \
     -target "$(uname -m)-apple-ios17.0-simulator" \
     -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \

@@ -1,6 +1,8 @@
 package dev.voly.agent;
 
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.JsonReader;
 import android.util.JsonToken;
@@ -25,7 +27,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
-/** Process-local event buffer. Never retains a request, query string, header or response. */
+/** Summaries never contain request details. Opt-in cURL data lives in a separate expiring buffer. */
 final class DebugNetwork {
     private DebugNetwork() {}
 
@@ -40,6 +42,11 @@ final class DebugNetwork {
     private static int delay;
     private static boolean offline;
     private static long throttleEnd;
+    private static DebugRequestExport export;
+    private static Handler cleanup;
+    private static final Runnable expireExport = () -> {
+        synchronized (DebugNetwork.class) { expire(); }
+    };
 
     static synchronized void enable(boolean requested) {
         // The host must explicitly select an emulator. ART itself accepts
@@ -68,6 +75,30 @@ final class DebugNetwork {
             switch (name) {
                 case "trace_read":
                     return read(args);
+                case "curl_capture":
+                    if (!args.has("enabled")) return error("Specify enabled.");
+                    if (!flag(args, "enabled", false)) {
+                        clearExport();
+                        return Json.put(Json.object(), "enabled", false);
+                    }
+                    String host = text(args, "host").toLowerCase(Locale.ROOT);
+                    int ttl = bounded(args, "ttl_seconds", 60, 1, 300);
+                    if (paused || !host.matches("[a-z0-9][a-z0-9.-]{0,252}"))
+                        return error("Resume capture and provide one exact host without a scheme or port.");
+                    clearExport();
+                    if (cleanup == null) cleanup = new Handler(Looper.getMainLooper());
+                    long deadline = SystemClock.elapsedRealtime() + ttl * 1000L;
+                    if (!cleanup.postDelayed(expireExport, ttl * 1000L))
+                        return error("Could not schedule removal of request details.");
+                    export = new DebugRequestExport(host, deadline);
+                    return new JSONObject().put("enabled", true).put("host", host).put("ttl_seconds", ttl);
+                case "export_curl":
+                    long id = args.getLong("id");
+                    if (!(args.get("id") instanceof Number) || args.getDouble("id") != id || id < 1)
+                        return error("Select a captured request ID.");
+                    JSONObject request = export == null ? null : export.request(id);
+                    return request != null ? request :
+                        error("No request details. Enable cURL for the exact host and repeat an OkHttp call before expiry.");
                 case "trace_clear":
                     clear();
                     break;
@@ -77,6 +108,7 @@ final class DebugNetwork {
                     boolean inspectJson = flag(args, "inspect_json", inspect);
                     if (pause != paused) generation++;
                     paused = pause;
+                    if (paused) clearExport();
                     if (inspectJson != inspect) {
                         inspect = inspectJson;
                         schemaGeneration++;
@@ -116,14 +148,21 @@ final class DebugNetwork {
     }
 
     private static void clear() {
+        clearExport();
         generation++;
         clearedThrough = sequence;
         dropped = 0;
         events.clear();
     }
 
+    private static void clearExport() {
+        export = null;
+        if (cleanup != null) cleanup.removeCallbacks(expireExport);
+    }
+
     private static void expire() {
         long now = SystemClock.elapsedRealtime();
+        if (export != null && now >= export.deadline) clearExport();
         if (mock != null && now >= mock.deadline) mock = null;
         if (now >= throttleEnd) {
             delay = 0;
@@ -175,10 +214,15 @@ final class DebugNetwork {
         Json.put(answer, "inspect_json", inspect);
         Json.put(answer, "coverage",
             (sawOkHttp ? "OkHttp observed" : "Waiting for supported OkHttp calls")
-            + " · Mocks and delay only for OkHttp · HttpURLConnection cache callbacks only"
+            + " · Mocks, delay and cURL only for supported OkHttp calls · HttpURLConnection cache callbacks only"
             + " · No native sockets, WebView or pre-attach history");
         Json.put(answer, "delay_ms", delay);
         Json.put(answer, "offline", offline);
+        if (export != null) {
+            Json.put(answer, "curl_host", export.host);
+            Json.put(answer, "curl_seconds", Math.max(1L, (export.deadline - SystemClock.elapsedRealtime() + 999) / 1000));
+            Json.put(answer, "curl_ids", export.ids());
+        }
         if (mock != null) {
             JSONObject m = Json.put(Json.object(), "method", mock.method);
             Json.put(m, "rule_id", mock.id);
@@ -251,8 +295,9 @@ final class DebugNetwork {
         final Mock rule;
         final int latency;
         final boolean disconnected, record, shape;
+        final Object ticket;
 
-        Call(String verb, URL url, boolean canMock) {
+        Call(String verb, URL url, boolean canMock, boolean hasRequest) {
             method = verb.matches("GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT") ? verb : "OTHER";
             String h = url.getHost();
             host = h.length() <= 255 ? h : ":host";
@@ -265,14 +310,33 @@ final class DebugNetwork {
             disconnected = rule == null && canMock && offline;
             record = !paused;
             shape = record && inspect;
+            ticket = record && export != null && hasRequest && export.host.equalsIgnoreCase(host)
+                ? export.reserve() : null;
         }
     }
 
-    static synchronized Call begin(String method, URL url, boolean canMock) {
-        if (!enabled) return null;
-        expire();
-        if (paused && (!canMock || (mock == null && delay == 0 && !offline))) return null;
-        return new Call(method, url, canMock);
+    static Call begin(String method, URL url, boolean canMock) {
+        return begin(method, url, canMock, null);
+    }
+
+    static Call begin(String method, URL url, boolean canMock, Object okHttpRequest) {
+        Call call;
+        synchronized (DebugNetwork.class) {
+            if (!enabled) return null;
+            expire();
+            if (paused && (!canMock || (mock == null && delay == 0 && !offline))) return null;
+            call = new Call(method, url, canMock, okHttpRequest != null);
+        }
+        if (call.ticket != null) {
+            // Don't hold the trace lock while inspecting OkHttp objects. If the
+            // host cleared capture meanwhile, the reserved ticket no longer exists.
+            JSONObject details = DebugRequestExport.sanitize(method, url, okHttpRequest);
+            synchronized (DebugNetwork.class) {
+                expire();
+                if (export != null) export.stage(call.ticket, details);
+            }
+        }
+        return call;
     }
 
     static synchronized boolean shouldInspect(Call call) {
@@ -300,20 +364,26 @@ final class DebugNetwork {
         if (simulated) Json.put(event, "rule_id", call.rule.id);
         Json.put(event, "error", failure);
         if (shape != null && shape.length() <= 2048 && shouldInspect(call)) Json.put(event, "shape", shape);
-        if (events.size() == CAPACITY) { events.removeFirst(); dropped++; }
+        expire();
+        if (events.size() == CAPACITY) {
+            JSONObject removed = events.removeFirst();
+            if (export != null) export.discard(removed.optLong("id"));
+            dropped++;
+        }
         events.addLast(event);
+        if (export != null && call.ticket != null) export.complete(call.ticket, sequence);
     }
 
     static String safePath(String path) {
         if (path == null || path.isEmpty()) return "/";
         StringBuilder safe = new StringBuilder();
-        boolean hideNext = false;
+        boolean hideNext = false, hideRest = false;
         for (String segment : path.substring(1).split("/", 24)) {
             if (safe.length() > 240) { safe.append("/…"); break; }
             boolean literal = segment.matches("[a-zA-Z_-]{0,24}|v[0-9]{1,3}");
-            safe.append('/').append(literal && !hideNext ? segment : ":id");
-            hideNext = segment.toLowerCase(Locale.ROOT).matches(
-                "tokens?|auth|verify|invite|password|reset|secret|keys?|users?|emails?|profiles?|accounts?|sessions?");
+            safe.append('/').append(literal && !hideNext && !hideRest ? segment : ":id");
+            hideRest = hideRest || DebugRequestExport.privatePathSegment(segment);
+            hideNext = segment.toLowerCase(Locale.ROOT).matches("users?|profiles?|accounts?");
         }
         return safe.toString();
     }

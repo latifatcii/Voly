@@ -114,6 +114,13 @@ public final class VolyNavigationController {
 
     // MARK: - Visible context
 
+    /// Use the same visible branch for appearance, direction and navigation.
+    /// Reading state must not load an offscreen controller's view.
+    static var visibleAppView: UIView? {
+        guard let context = Context.current() else { return nil }
+        return context.visibleLeaf.viewIfLoaded ?? context.top.viewIfLoaded ?? context.root.viewIfLoaded
+    }
+
     /// Snapshot of "what is on screen" used by both the availability check
     /// and the action itself, so they can't disagree.
     @MainActor

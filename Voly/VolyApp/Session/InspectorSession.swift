@@ -30,7 +30,10 @@ final class InspectorSession {
     private var pendingPickTransition: Task<Void, Never>?
     private var selectedPeer: ConnectionManager.Peer?
     /// Booted simulators and their per-simulator runtime integration.
-    let simulators = VolySimulatorManager()
+    @ObservationIgnored private(set) lazy var simulators = VolySimulatorManager { [weak self] launch, capture in
+        guard let self else { throw WebSocketClient.ClientError.notConnected }
+        return try await self.confirmAgent(for: launch, capture: capture)
+    }
     /// Android emulators and the agents attached to the apps running in them.
     let android = AndroidDeviceManager()
     let sourceNavigator = VolySourceNavigator()
@@ -69,7 +72,7 @@ final class InspectorSession {
         }
         connections.onPeerAppeared = { [weak self] peer in
             guard let self, self.autoConnectEnabled else { return }
-            if !self.hasAutoConnected, self.state.connectionStatus == .disconnected {
+            if !self.hasAutoConnected, self.state.connectionStatus == .disconnected, self.canAutoSelect(peer) {
                 self.hasAutoConnected = true
                 log.notice("auto-connecting to first discovered peer: \(peer.displayName, privacy: .public)")
                 Task { [weak self] in
@@ -84,6 +87,14 @@ final class InspectorSession {
                 }
             }
         }
+    }
+
+    /// A restart briefly removes the selected process. Do not move the
+    /// inspector to another simulator running the same app in that gap.
+    private func canAutoSelect(_ peer: ConnectionManager.Peer) -> Bool {
+        guard let previous = selectedPeer, let device = previous.deviceUDID,
+              let pid = previous.pid, simulators.restartingPIDs.contains(pid) else { return true }
+        return peer.deviceUDID == device && peer.bundleIdentifier == previous.bundleIdentifier && peer.pid != pid
     }
 
     func connect(to peer: ConnectionManager.Peer) async {
@@ -172,7 +183,7 @@ final class InspectorSession {
             return
         }
         log.notice("connected in background to \(peer.displayName, privacy: .public) pid=\(peer.pid ?? -1) sim=\(peer.deviceUDID ?? "-", privacy: .public)")
-        if self.client == nil, state.connectionStatus == .disconnected {
+        if self.client == nil, state.connectionStatus == .disconnected, canAutoSelect(peer) {
             // Nothing is being inspected (the first connection failed or its
             // app went away): this one takes the inspector.
             selectedPeer = peer
@@ -842,6 +853,34 @@ final class InspectorSession {
         await pollPortFiles()
     }
 
+    /// Only a handshaken connection to the exact simctl process counts. Reuse
+    /// the pool because another connection would evict the UI's own session.
+    private func confirmAgent(for launch: SimctlLauncher.LaunchResult, capture: Bool) async throws -> Bool {
+        func target() -> ConnectionManager.Peer? {
+            connections.peers.first {
+                $0.deviceUDID == launch.deviceUDID && $0.pid == launch.pid &&
+                    $0.bundleIdentifier == launch.bundleIdentifier && $0.token?.isEmpty == false
+            }
+        }
+        if target() == nil {
+            // Avoid spawning simctl for every poll while the app starts.
+            guard portFileWatcher.scan(deviceUDIDs: [launch.deviceUDID]).contains(where: {
+                $0.pid == launch.pid && $0.bundleIdentifier == launch.bundleIdentifier
+            }) else { return false }
+            await refreshDiscovery()
+        }
+        guard let peer = target() else { return false }
+        await connectInBackground(peer)
+        try Task.checkCancellation()
+        guard let client = clients[peer.id], let agent = await client.agent else { return false }
+        try launch.validate(agent)
+        if capture {
+            let response = try await client.send(SimctlLauncher.LaunchResult.captureProbe)
+            try launch.validateCapture(response)
+        }
+        return clients[peer.id] === client
+    }
+
     /// Send a command to any discovered app, connecting to it first if
     /// needed. Unlike the inspector's own operations this doesn't change
     /// which app the window is showing.
@@ -939,7 +978,7 @@ final class InspectorSession {
             // whatever's there — preferring a relaunch of the same app.
             if self.autoConnectEnabled {
                 let previous = self.selectedPeer
-                let peers = self.connections.peers.filter { $0.id != peerID }
+                let peers = self.connections.peers.filter { $0.id != peerID && self.canAutoSelect($0) }
                 let next = peers.first {
                     $0.bundleIdentifier != nil && $0.bundleIdentifier == previous?.bundleIdentifier
                         && $0.deviceUDID == previous?.deviceUDID

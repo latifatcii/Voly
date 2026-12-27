@@ -73,7 +73,9 @@ struct ScreenDescriber {
                 described[0].layout = Self.layoutDetails(of: view)
             }
         }
-        let traits = scene?.traitCollection ?? UITraitCollection.current
+        // A window or presented controller may override the device appearance.
+        let visible = request.rootID == nil ? VolyNavigationController.visibleAppView : roots.first
+        let traits = visible?.traitCollection ?? scene?.traitCollection ?? UITraitCollection.current
         let bounds = scene?.coordinateSpace.bounds ?? .zero
         return ScreenDescription(
             appName: Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String

@@ -1,5 +1,6 @@
 #if os(macOS) || targetEnvironment(simulator)
 import Foundation
+import Network
 import XCTest
 @testable import VolyAgent
 
@@ -128,6 +129,16 @@ final class NetworkInspectorTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(inspector.claimStub(request))
     }
 
+    func testCaptureNeedsOneWorkingTaskObservationPath() throws {
+        let resume = #selector(URLSessionTask.resume)
+        let protocols = #selector(getter: URLSessionConfiguration.protocolClasses)
+        XCTAssertFalse(NetworkTransport.installHooks { _, selector, _ in selector != resume && selector != protocols })
+        XCTAssertTrue(NetworkTransport.installHooks { _, selector, _ in selector == resume })
+        XCTAssertTrue(NetworkTransport.installHooks { _, selector, _ in selector == protocols })
+        NetworkTransport.install()
+        XCTAssertEqual(try action("trace_read", on: .shared)["observer_installed"] as? Bool, true)
+    }
+
     func testDelayedTaskStaysSuspendedAndCancelledMockDoesNotCount() async throws {
         NetworkTransport.install()
         let shared = NetworkInspector.shared
@@ -172,6 +183,64 @@ final class NetworkInspectorTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(rows.last?["rule_id"])
         let state = try XCTUnwrap(try action("trace_read", on: shared)["mock"] as? Object)
         XCTAssertEqual(state["hits"] as? Int, 0)
+    }
+
+    func testForwardedRequestsMatchLoopbackHitsAndOneMock() async throws {
+        NetworkTransport.install()
+        let shared = NetworkInspector.shared
+        try action("trace_clear", on: shared)
+        defer {
+            _ = shared.handle("mock_clear", "{}")
+            _ = shared.handle("trace_clear", "{}")
+        }
+
+        let origin = try LoopbackOrigin()
+        defer { origin.listener.cancel() }
+        let ready = expectation(description: "loopback listener started")
+        origin.listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.fulfill() }
+        }
+        origin.listener.start(queue: origin.queue)
+        await fulfillment(of: [ready], timeout: 3)
+        let port = try XCTUnwrap(origin.listener.port)
+        let endpoint = URL(string: "http://127.0.0.1:\(port)/orders")!
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ForwardingFixtureProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        try action("curl_capture", #"{"enabled":true,"host":"127.0.0.1"}"#, on: shared)
+        var post = URLRequest(url: endpoint.appending(queryItems: [.init(name: "mock", value: "yes")]))
+        post.httpMethod = "POST"
+        post.httpBody = Data(#"{"page":2}"#.utf8)
+        post.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (mock, response) = try await session.data(for: post)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 409)
+        XCTAssertEqual(String(decoding: mock, as: UTF8.self), #"{"busy":true}"#)
+        XCTAssertEqual(origin.hits, 0)
+        let sameRequest = URLRequest(url: endpoint)
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    let (_, response) = try await session.data(for: sameRequest)
+                    return (response as? HTTPURLResponse)?.statusCode ?? 0
+                }
+            }
+            for try await status in group { XCTAssertEqual(status, 200) }
+        }
+        let rows = try events(on: shared)
+        XCTAssertEqual(origin.hits, 4)
+        XCTAssertFalse(origin.sawForwardingMetadata)
+        XCTAssertEqual(rows.count, origin.hits + 1)
+        XCTAssertEqual(rows.filter { $0["status"] as? Int == 200 }.count, 4)
+        XCTAssertEqual(rows.filter { $0["status"] as? Int == 409 }.count, 1)
+        XCTAssertEqual(rows.filter { $0["mocked"] as? Bool == true }.count, 1)
+        XCTAssertEqual(try (action("trace_read", on: shared)["mock"] as? Object)?["hits"] as? Int, 1)
+        let mockID = try XCTUnwrap(rows.first { $0["mocked"] as? Bool == true }?["id"] as? Int)
+        let exported = try action("export_curl", #"{"id":\#(mockID)}"#, on: shared)
+        XCTAssertEqual(exported["method"] as? String, "POST")
+        XCTAssertEqual(exported["body"] as? String, #"{"page":2}"#)
+        XCTAssertEqual(exported["url"] as? String, post.url?.absoluteString)
     }
 
     /// Exercise Foundation's actual KVO and callback order without a server,
@@ -227,5 +296,51 @@ private final class LocalFixtureProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
+}
+
+/// Emulate an app's own URLProtocol which hands off the same request to a
+/// separate URLSession, including a mock selected only by the inner task.
+private final class ForwardingFixtureProtocol: URLProtocol, @unchecked Sendable {
+    private let session = URLSession(configuration: .ephemeral)
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        if request.url?.query == "mock=yes" {
+            _ = NetworkInspector.shared.handle("mock_set", #"{"method":"POST","host":"127.0.0.1","path":"/orders","status":409,"body":"{\"busy\":true}","rule_id":"forwarded"}"#)
+        }
+        session.dataTask(with: request) { [self] data, response, error in
+            if let response { client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed) }
+            if let data { client?.urlProtocol(self, didLoad: data) }
+            if let error { client?.urlProtocol(self, didFailWithError: error) }
+            else { client?.urlProtocolDidFinishLoading(self) }
+        }.resume()
+    }
+    override func stopLoading() { session.invalidateAndCancel() }
+}
+
+private final class LoopbackOrigin: @unchecked Sendable {
+    let listener: NWListener
+    let queue = DispatchQueue(label: "VolyTests.loopback")
+    private var requests = 0
+    private var sawMetadata = false
+    var hits: Int { queue.sync { requests } }
+    var sawForwardingMetadata: Bool { queue.sync { sawMetadata } }
+
+    init() throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { return }
+            connection.start(queue: self.queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                guard let data, !data.isEmpty else { return connection.cancel() }
+                if String(decoding: data, as: UTF8.self).contains("dev.voly.agent.forwarding") { self.sawMetadata = true }
+                self.requests += 1
+                let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nOK"
+                connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+    }
 }
 #endif

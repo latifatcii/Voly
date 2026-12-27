@@ -8,7 +8,9 @@ This restarts the fixtures. No edits to their app sources are needed.
 """
 import json
 import os
+import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -35,11 +37,58 @@ def call(name, app=None, **args):
     return result
 
 
+def check_two_simulators():
+    """Keep the non-target PID and all its requests unchanged across relaunch."""
+    devices = os.environ["VOLY_SCRIPTED_SIMULATORS"].split(",")
+    assert len(devices) == 2 and len(set(devices)) == 2
+
+    def instances():
+        text = call("list_apps")["content"][0]["text"]
+        found = re.findall(r"handle=(file:([^: ]+):local\.voly\.EarlyNetwork:\d+)", text)
+        assert len(found) == 2 and {device for _, device in found} == set(devices)
+        return {device: handle for handle, device in found}
+
+    def startup(handle):
+        call("wait_for_request", handle, query="/ready", timeout_ms=10000)
+        result = call("trace_read", handle)["structuredContent"]
+        rows = result["events"]
+        assert result["observer_installed"] and sorted(e["path"] for e in rows) == sorted(
+            ["/early", "/launch", "/temporary", "/async", "/ready"])
+        assert all(e["status"] == 200 and not e["mocked"] for e in rows)
+        return rows
+
+    current = instances()
+    if os.getenv("VOLY_TEST_FORCE_LIGHT") == "1":
+        matrix = call("run_ui_matrix", current[devices[0]], appearances=["dark"])["structuredContent"]
+        row = matrix["results"][0]
+        assert matrix["restored"] and row["partial"] and row["requested"]["appearance"] == "dark"
+        assert row["appearance"] == "light" and row.get("observedAudit") and row["notes"]
+        print("  verified forced light is reported separately from requested dark", flush=True)
+    for target, other in [devices, list(reversed(devices))]:
+        startup(current[target])
+        untouched = startup(current[other])
+        call("capture_launch", current[target])
+        new = instances()
+        assert new[target] != current[target] and new[other] == current[other]
+        assert startup(new[other]) == untouched
+        startup(new[target])
+        print("  verified independent launch on", target, flush=True)
+        current = new
+
+
 def inspect(app):
     print("Checking", app, flush=True)
     call("list_apps")
+    if app == IOS and os.getenv("VOLY_TEST_UNATTACHED") == "1":
+        device = os.environ["VOLY_SCRIPTED_SIMULATORS"].split(",")[0]
+        call("capture_launch", bundle_id=IOS, simulator=device)
+        early = call("wait_for_request", app, query="/ready", timeout_ms=10000)["structuredContent"]
+        assert early["observer_installed"]
+        initial = call("trace_read", app)["structuredContent"]
+        assert sorted(e["path"] for e in initial["events"]) == sorted(["/early", "/launch", "/temporary", "/async", "/ready"])
+        print("  attached and verified startup on a previously uninstrumented simulator app", flush=True)
     status = call("diagnostics_status")["structuredContent"]
-    assert status["tools"] >= 50 and status["calls"][0]["name"] == "diagnostics_status"
+    assert status["tools"] >= 53 and status["calls"][0]["name"] == "diagnostics_status"
     print("  live MCP tools", status["tools"], flush=True)
     state = call("get_app_state", app)["structuredContent"]
     assert all(state["permissions"].values()) and state["simulator"]
@@ -65,12 +114,26 @@ def inspect(app):
         assert single["restored"] and "Inspection Lab" in single["html"]
         print("  variant report OK", flush=True)
     if os.getenv("VOLY_TEST_RECORDING") == "1":
-        recording = call("device_control", app, action="record", seconds=2)["structuredContent"]
-        path = Path(recording["path"])
-        assert path.parent == Path.home() / "Movies" / "Voly" and path.name.startswith("Voly-")
-        assert path.suffix in (".mp4", ".mov") and path.stat().st_size > 0
-        print("  recorded", path.stat().st_size, "bytes", flush=True)
-        path.unlink()
+        displays = ["primary", "primary-1"] if app == IOS and os.getenv("VOLY_TEST_DUO") == "1" else ["primary"]
+        for display in displays:
+            options = {} if display == "primary" else {"display": display}
+            recording = call("device_control", app, action="record", seconds=2, **options)["structuredContent"]
+            assert recording["display"] == display
+            path = Path(recording["path"])
+            assert path.parent == Path.home() / "Movies" / "Voly" and path.name.startswith("Voly-")
+            assert path.suffix in (".mp4", ".mov") and path.stat().st_size > 0
+            print("  recorded", display, path.stat().st_size, "bytes", flush=True)
+            if shutil.which("ffprobe"):
+                probe = subprocess.check_output([
+                    "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                    "stream=codec_name,width,height,nb_frames,duration", "-of", "json", str(path)
+                ], text=True, timeout=10)
+                video = json.loads(probe)["streams"][0]
+                print("  video", video, flush=True)
+                assert video["width"] > 0 and video["height"] > 0 and int(video["nb_frames"]) >= 1
+                if app == IOS:
+                    assert float(video["duration"]) >= 1.98
+            path.unlink()
     if os.getenv("VOLY_TEST_LAUNCH_ARGS") == "1":
         extras = ["volyTest=enabled"] if app == ANDROID else ["-VolyFixture", "enabled"]
         call("device_control", app, action="launch", arguments=extras)
@@ -93,6 +156,7 @@ def inspect(app):
     assert len({e["id"] for e in trace["events"]}) == len(paths)
     assert all(e["status"] == 200 and not e["mocked"] for e in trace["events"])
     if app == IOS:
+        assert trace["observer_installed"]
         assert sorted(paths) == sorted(["/early", "/launch", "/temporary", "/async", "/ready"]), paths
     else:
         assert paths.count("/startup") == 1 and paths.count("/platform/startup") == 1
@@ -126,6 +190,10 @@ if __name__ == "__main__":
             or not os.getenv("VOLY_SUPPORT_DIRECTORY") or not os.getenv("VOLY_SCRIPTED_SIMULATORS")
             or not set(selected) <= set(os.getenv("VOLY_SCRIPTED_APPS", "").split(",")) <= {IOS, ANDROID}):
         sys.exit("Run with the isolated scripted test host and fixture allowlist.")
-    for target in selected:
-        inspect(target)
+    if os.getenv("VOLY_TEST_TWO_IOS") == "1":
+        assert selected == [IOS]
+        check_two_simulators()
+    else:
+        for target in selected:
+            inspect(target)
     print("Diagnostics MCP smoke passed")

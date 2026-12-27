@@ -73,7 +73,7 @@ final class DebugOkHttp implements InvocationHandler {
         Object req = request.invoke(chain);
         DebugNetwork.Call call = null;
         try {
-            call = DebugNetwork.begin((String) method.invoke(req), (URL) toUrl.invoke(url.invoke(req)), true);
+            call = DebugNetwork.begin((String) method.invoke(req), (URL) toUrl.invoke(url.invoke(req)), true, req);
         } catch (Exception ignored) { /* Observer failure must not suppress a real request. */ }
 
         Object result;

@@ -1,6 +1,7 @@
 package dev.voly.agent;
 
 import android.os.SystemClock;
+import android.os.Looper;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -9,10 +10,12 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowBuild;
 
 import java.io.InterruptedIOException;
+import java.lang.reflect.Field;
 import java.net.ResponseCache;
 import java.net.SocketTimeoutException;
 import java.net.URL;
@@ -27,10 +30,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import okhttp3.Interceptor;
+import okhttp3.FormBody;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
+import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 import okhttp3.internal.connection.RealCall;
@@ -77,6 +82,10 @@ public class DebugNetworkTest {
 
     private Response request(boolean cancelled) throws Exception {
         Request req = new Request.Builder().url(URL).header("X-Private", "PRIVATE").build();
+        return request(req, cancelled);
+    }
+
+    private Response request(Request req, boolean cancelled) throws Exception {
         Interceptor app = chain -> {
             calls.incrementAndGet();
             return new Response.Builder().protocol(Protocol.HTTP_1_1).code(201).message("Created")
@@ -270,5 +279,131 @@ public class DebugNetworkTest {
         assertTrue(DebugNetwork.action("trace_read", "{}").has("error"));
         DebugNetwork.enable(true);
         assertFalse(run("trace_read", "{}").has("mock"));
+    }
+
+    private void capture() {
+        run("curl_capture", "{\"enabled\":true,\"host\":\"TEST.invalid\",\"ttl_seconds\":30}");
+    }
+
+    private JSONObject export(Request req) throws Exception {
+        try (Response response = request(req, false)) {
+            assertSame(req, response.request());
+            assertEquals(201, response.code());
+        }
+        JSONArray events = events();
+        long id = events.getJSONObject(events.length() - 1).getLong("id");
+        return DebugNetwork.action("export_curl", "{\"id\":" + id + "}");
+    }
+
+    @Test public void exportIsScopedToNewOkHttpCallsAndSanitizesAllFields() throws Exception {
+        Request req = new Request.Builder()
+            .url("https://PRIVATE:PRIVATE@test.invalid:8042/v1/orders?item=a%2Bb&%74oken=PRIVATE&item=3#PRIVATE")
+            .header("X-Public", "value").header("Authorization", "Bearer PRIVATE")
+            .header("Cookie", "PRIVATE").header("X-API-Key", "PRIVATE")
+            .post(RequestBody.create("{\"items\":[{\"card\":5,\"password\":\"PRIVATE\",\"valid\":true}],"
+                + "\"details\":{\"access_token\":\"PRIVATE\"}}", MediaType.get("application/my+json"))).build();
+        assertTrue(export(req).has("error"));
+        assertFalse(run("trace_read", "{}").has("curl_ids"));
+        capture();
+        assertTrue(export(req.newBuilder().url("https://sub.test.invalid/orders").build()).has("error"));
+        JSONObject out = export(req);
+        assertEquals("POST", out.getString("method"));
+        assertEquals("https://test.invalid:8042/v1/orders?item=a%2Bb&%74oken=REDACTED&item=3", out.getString("url"));
+        assertTrue(out.getBoolean("redacted"));
+        assertFalse(out.toString().contains("PRIVATE"));
+        assertEquals("value", out.getJSONObject("headers").getString("X-Public"));
+        assertTrue(out.getJSONObject("headers").getString("Content-Type").startsWith("application/my+json"));
+        JSONObject body = new JSONObject(out.getString("body"));
+        assertEquals("REDACTED", body.getJSONObject("details").getString("access_token"));
+        assertEquals(5, body.getJSONArray("items").getJSONObject(0).getInt("card"));
+        assertEquals("REDACTED", body.getJSONArray("items").getJSONObject(0).getString("password"));
+        DebugNetwork.complete(DebugNetwork.begin("GET", new URL(URL), false), 200, 50, null, null);
+        JSONObject trace = run("trace_read", "{}");
+        assertEquals("test.invalid", trace.getString("curl_host"));
+        assertEquals(1, trace.getJSONArray("curl_ids").length());
+        assertTrue(trace.getInt("curl_seconds") > 0 && trace.getInt("curl_seconds") <= 30);
+        assertFalse(trace.toString().contains("PRIVATE"));
+        assertFalse(trace.toString().contains("X-Public"));
+        assertFalse(trace.toString().contains("item="));
+        assertEquals(3, calls.get());
+        JSONObject reset = export(new Request.Builder().url("https://test.invalid/re%73et/PRIVATE/PRIVATE").build());
+        assertEquals("https://test.invalid/re%73et/REDACTED/REDACTED", reset.getString("url"));
+        assertTrue(reset.getBoolean("redacted"));
+        assertFalse(events().toString().contains("PRIVATE"));
+    }
+
+    @Test public void exportPreservesBuiltInFormsByteStringsAndByteRanges() throws Exception {
+        capture();
+        Request.Builder builder = new Request.Builder().url("http://test.invalid/orders?color=blue");
+        FormBody form = new FormBody.Builder().add("filter", "red & blue").add("session_id", "PRIVATE").build();
+        JSONObject out = export(builder.post(form).build());
+        assertEquals("filter=red%20%26%20blue&session_id=REDACTED", out.getString("body"));
+        assertEquals("application/x-www-form-urlencoded", out.getJSONObject("headers").getString("Content-Type"));
+        assertTrue(out.getBoolean("redacted"));
+        MediaType json = MediaType.get("application/json");
+        String original = "{ \"text\": \"don't change this\" }";
+        JSONObject string = export(builder.post(RequestBody.create(okio.ByteString.encodeUtf8(original), json)).build());
+        assertEquals(original, string.getString("body"));
+        assertFalse(string.getBoolean("redacted"));
+        byte[] raw = "PRIVATE[1,2]PRIVATE".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        JSONObject range = export(builder.post(RequestBody.create(raw, json, 7, 5)).build());
+        assertEquals("[1,2]", range.getString("body"));
+        assertFalse(range.toString().contains("PRIVATE"));
+    }
+
+    @Test public void exportNeverTouchesCustomStreamingBodiesOrPretendsToHaveBinaryData() throws Exception {
+        capture();
+        Request.Builder builder = new Request.Builder().url(URL);
+        AtomicInteger accessed = new AtomicInteger();
+        RequestBody custom = new RequestBody() {
+            @Override public boolean isOneShot() { accessed.incrementAndGet(); return true; }
+            @Override public boolean isDuplex() { accessed.incrementAndGet(); return true; }
+            @Override public long contentLength() { accessed.incrementAndGet(); return 100; }
+            @Override public MediaType contentType() { accessed.incrementAndGet(); return MediaType.get("application/json"); }
+            @Override public void writeTo(okio.BufferedSink ignored) { accessed.incrementAndGet(); }
+        };
+        assertTrue(export(builder.post(custom).build()).has("error"));
+        assertEquals(0, accessed.get());
+        MediaType json = MediaType.get("application/json");
+        for (RequestBody body : new RequestBody[]{RequestBody.create(new byte[16385], json),
+                RequestBody.create(new byte[]{(byte) 0xff}, json),
+                RequestBody.create("PRIVATE", json), RequestBody.create("{}", MediaType.get("text/plain"))}) {
+            JSONObject error = export(builder.post(body).build());
+            assertTrue(error.has("error"));
+            assertFalse(error.toString().contains("PRIVATE"));
+        }
+        assertEquals(5, calls.get());
+    }
+
+    @Test public void exportExpiresWhenIdleAndErasesInFlightAndCompletedDetails() throws Exception {
+        for (String invalid : new String[]{"{}", "{\"enabled\":true,\"host\":\"*\"}",
+                "{\"enabled\":true,\"host\":\"test.invalid:443\"}", "{\"enabled\":true,\"host\":\"a\",\"ttl_seconds\":301}"})
+            assertTrue(DebugNetwork.action("curl_capture", invalid).has("error"));
+        Request req = new Request.Builder().url(URL).build();
+        capture();
+        DebugNetwork.Call previousCall = DebugNetwork.begin("GET", new URL(URL), true, req);
+        run("curl_capture", "{\"enabled\":false}");
+        capture();
+        DebugNetwork.complete(previousCall, 200, 0, null, null);
+        assertEquals(0, run("trace_read", "{}").getJSONArray("curl_ids").length());
+        for (int i = 0; i < 21; i++) assertFalse(export(req).has("error"));
+        JSONArray ids = run("trace_read", "{}").getJSONArray("curl_ids");
+        assertEquals(20, ids.length());
+        String first = "{\"id\":" + events().getJSONObject(1).getLong("id") + "}";
+        assertTrue(DebugNetwork.action("export_curl", first).has("error"));
+        run("trace_pause", "{\"paused\":true}");
+        assertFalse(run("trace_read", "{}").has("curl_ids"));
+        assertTrue(DebugNetwork.action("curl_capture", "{\"enabled\":true,\"host\":\"test.invalid\"}").has("error"));
+        run("trace_pause", "{\"paused\":false}");
+        capture();
+        run("trace_clear", "{}");
+        assertFalse(run("trace_read", "{}").has("curl_host"));
+        run("curl_capture", "{\"enabled\":true,\"host\":\"test.invalid\",\"ttl_seconds\":1}");
+        assertFalse(export(req).has("error"));
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS);
+        Field buffer = DebugNetwork.class.getDeclaredField("export");
+        buffer.setAccessible(true);
+        assertNull(buffer.get(null));
+        assertFalse(run("trace_read", "{}").has("curl_seconds"));
     }
 }

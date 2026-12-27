@@ -1,8 +1,24 @@
+@preconcurrency import AVFoundation
 import Foundation
 
+private struct LegacyDisplayRequired: Error {}
+
 extension LabDevice {
-    func record(seconds: Int, movies: URL? = nil,
+    func record(seconds: Int, display: String = "primary", movies: URL? = nil,
+                simulatorTool: URL = URL(fileURLWithPath: "/usr/bin/xcrun"),
                 authorize: @escaping @Sendable () async throws -> Void = {}) async throws -> URL {
+        guard (1...60).contains(seconds) else { throw ToolError("Choose a recording length from 1 to 60 seconds.") }
+        if android {
+            // adb shell reparses its arguments. A physical ID must be decimal,
+            // and can exceed the precision of an MCP client's JSON numbers.
+            guard display == "primary" || (display.range(of: #"^[0-9]{1,20}\z"#, options: .regularExpression) != nil
+                && UInt64(display) != nil) else {
+                throw ToolError("Choose primary or a decimal Android physical display ID.")
+            }
+        } else if display.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z"#, options: .regularExpression) == nil {
+            throw ToolError("Choose a Simulator screen name, ID or UUID, such as primary or primary-1.")
+        }
+        try Task.checkCancellation()
         try await authorize()
         let fm = FileManager.default
         let directory = (movies ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Movies"))
@@ -14,7 +30,9 @@ extension LabDevice {
             if android {
                 let remote = "/sdcard/\(name).mp4"
                 do {
-                    try await adb(["shell", "screenrecord", "--time-limit", String(seconds), remote], timeout: Double(seconds + 12))
+                    let target = display == "primary" ? [] : ["--display-id", display]
+                    try await adb(["shell", "screenrecord", "--time-limit", String(seconds)] + target + [remote],
+                                  timeout: Double(seconds + 12))
                     try Task.checkCancellation()
                     try await authorize()
                     try await adb(["pull", remote, movie.path], timeout: 35)
@@ -22,13 +40,23 @@ extension LabDevice {
                     _ = await Task.detached { try? await adb(["shell", "rm", "-f", remote]) }.value
                     throw error
                 }
-                try await adb(["shell", "rm", "-f", remote])
+                _ = try await Task.detached { try await adb(["shell", "rm", "-f", remote]) }.value
             } else {
-                try await recordSimulator(seconds: seconds, to: movie, authorize: authorize)
+                do {
+                    try await recordSimulator(simulatorTool, display: display, seconds: seconds, to: movie, authorize: authorize)
+                } catch is LegacyDisplayRequired {
+                    try Task.checkCancellation()
+                    try await authorize()
+                    try? fm.removeItem(at: movie)
+                    try await recordSimulator(simulatorTool, display: "internal", seconds: seconds, to: movie, authorize: authorize)
+                }
+                try Task.checkCancellation()
+                try await authorize()
+                try await Self.preserveRecordingDuration(movie, seconds: seconds)
             }
             try Task.checkCancellation()
             try await authorize()
-            guard let size = try movie.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else {
+            guard let size = try? movie.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else {
                 throw ToolError("The device did not capture any video frames.")
             }
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: movie.path)
@@ -39,13 +67,83 @@ extension LabDevice {
         }
     }
 
+    /// simctl can stop emitting samples while the display is still, even
+    /// producing a one-frame movie. Remux the compressed frames with their
+    /// original timestamps and explicitly end the final sample at the target.
+    static func preserveRecordingDuration(_ movie: URL, seconds: Int) async throws {
+        let asset = AVURLAsset(url: movie)
+        let failure = ToolError("The simulator could not finalize the video for the requested duration.")
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw failure }
+        let range = try await track.load(.timeRange)
+        let duration = CMTime(value: Int64(seconds), timescale: 1)
+        let tolerance = CMTime(value: 1, timescale: 60)
+        guard range.isValid && range.duration.isNumeric else { throw failure }
+        // A simctl movie can have a long edit list but short media samples.
+        // AVFoundation reports the full edit duration while other players
+        // stop at the last encoded sample. Always finalize the stream time.
+        let end = range.start + max(range.duration, duration)
+
+        let temporary = movie.deletingPathExtension().appendingPathExtension("extended.mov")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let reader = try AVAssetReader(asset: asset)
+        let source = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        source.alwaysCopiesSampleData = false
+        let writer = try AVAssetWriter(outputURL: temporary, fileType: .mov)
+        guard let format = try await track.load(.formatDescriptions).first else { throw failure }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: format)
+        input.transform = try await track.load(.preferredTransform)
+        input.mediaTimeScale = try await track.load(.naturalTimeScale)
+        guard reader.canAdd(source), writer.canAdd(input) else { throw failure }
+        reader.add(source)
+        writer.add(input)
+        defer {
+            if reader.status == .reading { reader.cancelReading() }
+            if writer.status == .writing { writer.cancelWriting() }
+        }
+        guard reader.startReading(), writer.startWriting() else { throw failure }
+        writer.startSession(atSourceTime: range.start)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        func append(_ sample: CMSampleBuffer) async throws {
+            try Task.checkCancellation()
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing, ContinuousClock.now < deadline else { throw failure }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard input.append(sample) else { throw failure }
+        }
+        var hasFrames = false
+        while let sample = source.copyNextSampleBuffer() {
+            // Discard the reader's old end-of-media marker.
+            guard sample.numSamples > 0 else { continue }
+            try await append(sample)
+            hasFrames = true
+        }
+        guard reader.status == .completed, hasFrames else { throw failure }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: end, decodeTimeStamp: end)
+        var marker: CMSampleBuffer?
+        guard CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: true, makeDataReadyCallback: nil,
+            refcon: nil, formatDescription: nil, sampleCount: 0, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &marker) == noErr, let marker else { throw failure }
+        CMSetAttachment(marker, key: kCMSampleBufferAttachmentKey_EndsPreviousSampleDuration,
+                        value: kCFBooleanTrue, attachmentMode: kCMAttachmentMode_ShouldNotPropagate)
+        try await append(marker)
+        writer.endSession(atSourceTime: end)
+        input.markAsFinished()
+        await writer.finishWriting()
+        try Task.checkCancellation()
+        guard writer.status == .completed, try await AVURLAsset(url: temporary).load(.duration) >= duration - tolerance else {
+            throw failure
+        }
+        _ = try FileManager.default.replaceItemAt(movie, withItemAt: temporary)
+    }
+
     /// simctl needs SIGINT to finish writing the movie. Count from the first
     /// frame rather than launch so a slow simulator can record short clips.
-    private func recordSimulator(seconds: Int, to movie: URL,
+    private func recordSimulator(_ tool: URL, display: String, seconds: Int, to movie: URL,
                                  authorize: @Sendable () async throws -> Void) async throws {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["simctl", "io", id, "recordVideo", "--codec=h264", movie.path]
+        process.executableURL = tool
+        process.arguments = ["simctl", "io", id, "recordVideo", "--codec=h264", "--display=\(display)", movie.path]
         process.standardOutput = FileHandle.nullDevice
         let log = movie.appendingPathExtension("log")
         guard FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
@@ -58,20 +156,27 @@ extension LabDevice {
         try process.run()
         do {
             let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            var nextCheck = ContinuousClock.now.advanced(by: .seconds(1))
             while true {
                 try await Task.sleep(for: .milliseconds(100))
                 let status = try String(contentsOf: log, encoding: .utf8)
                 guard process.isRunning, ContinuousClock.now < deadline else {
-                    throw ToolError("Simulator could not start recording. \(status.prefix(250))")
+                    if !process.isRunning, display == "primary", !status.localizedCaseInsensitiveContains("Recording started"),
+                       SimulatorDisplay.needsLegacyPrimary(status) { throw LegacyDisplayRequired() }
+                    throw ToolError("Could not record display \(display). Select a powered screen. \(status.prefix(250))")
                 }
                 if status.localizedCaseInsensitiveContains("Recording started") { break }
+                if ContinuousClock.now >= nextCheck {
+                    try await authorize()
+                    nextCheck = ContinuousClock.now.advanced(by: .seconds(1))
+                }
             }
             let end = ContinuousClock.now.advanced(by: .seconds(seconds))
             while ContinuousClock.now < end {
                 try await Task.sleep(until: min(end, ContinuousClock.now.advanced(by: .seconds(1))), clock: .continuous)
                 try await authorize()
+                guard process.isRunning else { throw ToolError("Recording stopped early on display \(display).") }
             }
-            guard process.isRunning else { throw ToolError("Recording stopped early.") }
             process.interrupt()
             let finish = ContinuousClock.now.advanced(by: .seconds(15))
             while process.isRunning, ContinuousClock.now < finish { try await Task.sleep(for: .milliseconds(100)) }
@@ -79,7 +184,21 @@ extension LabDevice {
                 throw ToolError("The simulator could not finalize the recording.")
             }
         } catch {
-            if process.isRunning { process.terminate() }
+            // Cancellation also cancels sleeps. Reap simctl independently
+            // before removing partial output or releasing the device lock.
+            if process.isRunning {
+                await Task.detached {
+                    guard process.isRunning else { return }
+                    process.terminate()
+                    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+                    while process.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+                    if process.isRunning {
+                        kill(process.processIdentifier, SIGKILL)
+                        let limit = ContinuousClock.now.advanced(by: .seconds(1))
+                        while process.isRunning, ContinuousClock.now < limit { try? await Task.sleep(for: .milliseconds(50)) }
+                    }
+                }.value
+            }
             throw error
         }
     }

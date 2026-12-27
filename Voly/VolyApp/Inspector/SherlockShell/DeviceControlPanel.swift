@@ -28,6 +28,8 @@ struct DeviceControlPanel: View {
     @State private var distance = 0.0
     @State private var speed = 12.0
     @State private var seconds = 10
+    @State private var recordingDisplay = "primary"
+    @State private var customDisplay = ""
     @State private var pending: Action?
     @State private var operation: Task<Void, Never>?
     @State private var action = ""
@@ -97,6 +99,9 @@ struct DeviceControlPanel: View {
             route = nil
             latitude = ""
             longitude = ""
+            recordingDisplay = "primary"
+            customDisplay = ""
+            movie = nil
             if operation == nil { message = "" }
         }
         .alert(item: $pending) { item in
@@ -305,14 +310,29 @@ struct DeviceControlPanel: View {
     }
 
     private var recording: some View {
-        VolySection("Record display") {
+        let target = recordingDisplay == "custom" ? customDisplay.trimmingCharacters(in: .whitespacesAndNewlines) : recordingDisplay
+        return VolySection("Record display") {
             VStack(alignment: .leading, spacing: 10) {
+                Picker("Screen", selection: $recordingDisplay) {
+                    Text("Primary").tag("primary")
+                    if !android {
+                        Text("iPhone Duo · Second screen").tag("primary-1")
+                        Text("External").tag("external")
+                    }
+                    Text(android ? "Physical display ID…" : "Screen name or ID…").tag("custom")
+                }
+                if recordingDisplay == "custom" {
+                    TextField(android ? "Decimal physical display ID" : "Screen name, ID or UUID", text: $customDisplay)
+                        .textFieldStyle(.plain).volyField()
+                }
                 HStack {
                     Stepper("Duration · \(seconds) s", value: $seconds, in: 1...60)
                     Spacer()
-                    Button { apply("record", ["seconds": .int(Int64(seconds))], confirm: "Record the full display?",
-                                   reason: "All apps and notifications will be visible. Voly saves the unmasked video to Movies/Voly.") }
+                    Button { apply("record", ["seconds": .int(Int64(seconds)), "display": .string(target)],
+                                   confirm: "Record display \(target) for \(seconds) seconds?",
+                                   reason: "All apps and notifications on this screen will be visible. Voly saves the unmasked video to Movies/Voly.") }
                     label: { Label("Record…", systemImage: "record.circle") }
+                    .disabled(target.isEmpty || target.utf8.count > 64)
                 }
                 Text("1–60 seconds without audio. Hide sensitive content before you start.")
                     .foregroundStyle(VolyTheme.dim)

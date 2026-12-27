@@ -65,6 +65,8 @@ For live checks, omit both demo arguments and pass the saved configuration. Only
 
 ## Test screen variants
 
+On iOS Voly checks the visible controller or window. If an app keeps light mode when dark mode is requested, the row remains partial. Review the requested conditions, actual appearance, notes and optional `observedAudit` for the screen that was visible. This cannot certify the missing dark appearance. A language override can reuse compatible regional translations. Ambiguous text and missing translations still require review in the app's own localization resources.
+
 Open **Inspection Lab → UI test matrix** on the screen to check. Choose languages, optional forced RTL, light and dark appearances, text sizes, and additional running apps. Increased contrast is available on iOS Simulator. Enable **Apply saved checks** to reuse the current app’s rules. The matrix runs up to 24 combinations. Omitted settings retain their current values. Preview images are unmasked and opt-in.
 
 Agents call `run_ui_matrix` with the same `config` as `audit_screen`. The existing `test_localizations` tool also accepts `config`. Use exact `list_apps` handles in `additional_apps`. Each row in `structuredContent.results` includes requested settings, observed appearance and text size, notes and an audit. A partial row needs review. Android may recreate the activity and apps may override device settings. Voly attempts to restore the original settings even on cancellation and reports any failure. It leaves conflicting external display changes in place.

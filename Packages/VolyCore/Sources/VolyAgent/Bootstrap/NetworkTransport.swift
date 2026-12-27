@@ -1,28 +1,47 @@
 #if targetEnvironment(simulator) || os(macOS)
 import Foundation
 import ObjectiveC
+import os
 
 /// Installed by the simulator loader before main, never by the linked SDK.
 /// Observe the app's own task so cookies, caching, redirects, delegates and TLS
 /// remain URLSession's responsibility. Never open a second upstream connection.
 enum NetworkTransport {
+    private static let observer = OSAllocatedUnfairLock(initialState: false)
+    /// A status probe must never trigger installation after the app started.
+    static var observerInstalled: Bool { observer.withLock { $0 } }
+
     static func install() { _ = installation }
 
     private static let installation: Void = {
-        exchange(URLSessionTask.self, #selector(URLSessionTask.resume), #selector(URLSessionTask.voly_resume))
-        exchange(URLSessionTask.self, #selector(URLSessionTask.suspend), #selector(URLSessionTask.voly_suspend))
-        exchange(URLSessionConfiguration.self, #selector(getter: URLSessionConfiguration.protocolClasses),
-                 #selector(URLSessionConfiguration.voly_protocolClasses))
-        exchange(URLSession.self, NSSelectorFromString("dataTaskWithURL:completionHandler:"), #selector(URLSession.voly_dataURL))
-        exchange(URLSession.self, NSSelectorFromString("dataTaskWithRequest:completionHandler:"), #selector(URLSession.voly_dataRequest))
+        let installed = installHooks(using: exchange)
+        observer.withLock { $0 = installed }
     }()
 
-    private static func exchange(_ type: AnyClass, _ original: Selector, _ wrapper: Selector) {
+    static func installHooks(using swap: (AnyClass, Selector, Selector) -> Bool) -> Bool {
+        // Both resume and URLProtocol.canInit(with:) independently attach
+        // an observer. Callback enrichment and delay support are optional.
+        let resume = swap(URLSessionTask.self, #selector(URLSessionTask.resume), #selector(URLSessionTask.voly_resume))
+        let protocols = swap(URLSessionConfiguration.self, #selector(getter: URLSessionConfiguration.protocolClasses),
+                             #selector(URLSessionConfiguration.voly_protocolClasses))
+        guard resume || protocols else { return false }
+        if resume {
+            _ = swap(URLSessionTask.self, #selector(URLSessionTask.suspend), #selector(URLSessionTask.voly_suspend))
+        }
+        _ = swap(URLProtocol.self, #selector(getter: URLProtocol.request), #selector(URLProtocol.voly_request))
+        _ = swap(URLSession.self, NSSelectorFromString("dataTaskWithURL:completionHandler:"), #selector(URLSession.voly_dataURL))
+        _ = swap(URLSession.self, NSSelectorFromString("dataTaskWithRequest:completionHandler:"), #selector(URLSession.voly_dataRequest))
+        return true
+    }
+
+    private static func exchange(_ type: AnyClass, _ original: Selector, _ wrapper: Selector) -> Bool {
         guard let first = class_getInstanceMethod(type, original),
               let second = class_getInstanceMethod(type, wrapper),
               let source = method_getTypeEncoding(first), let target = method_getTypeEncoding(second),
-              strcmp(source, target) == 0 else { return }
+              strcmp(source, target) == 0 else { return false }
+        let replacement = method_getImplementation(second)
         method_exchangeImplementations(first, second)
+        return method_getImplementation(first) == replacement
     }
 }
 
@@ -31,6 +50,7 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
     private var observation: NSKeyValueObservation?
     private let lock = NSLock()
     private var completed = false
+    private var forwarded = false
     private var applied = false
     private var delayedResumePending = false
     private var delayedResumeSuspended = false
@@ -38,8 +58,36 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
     private var stub: NetworkInspector.Stub?
     private static let attachLock = NSLock()
     nonisolated(unsafe) private static var key: UInt8 = 0
+    // URLProtocol middleware can forward one task through another session.
+    // Only link explicit descendants, never coalesce by URL or timing.
+    private static let forwardingKey = "dev.voly.agent.forwarding"
+    nonisolated(unsafe) private static let forwarders = NSMapTable<NSString, VolyTaskObservation>.weakToWeakObjects()
+    private var forwardingID: NSString?
+    private weak var source: URLSessionTask?
 
-    private init(start: NetworkInspector.Start) { self.start = start }
+    func markForwarding(_ request: NSMutableURLRequest) {
+        let id = Self.attachLock.withLock {
+            if let forwardingID { return forwardingID }
+            let id = UUID().uuidString as NSString
+            forwardingID = id
+            Self.forwarders.setObject(self, forKey: id)
+            return id
+        }
+        URLProtocol.setProperty(id, forKey: Self.forwardingKey, in: request)
+    }
+
+    private static func parent(of request: URLRequest) -> VolyTaskObservation? {
+        guard let id = URLProtocol.property(forKey: forwardingKey, in: request) as? NSString,
+              let parent = attachLock.withLock({ forwarders.object(forKey: id) }),
+              let original = parent.source?.originalRequest, original.url == request.url,
+              original.httpMethod == request.httpMethod, parent.lock.withLock({ !parent.completed }) else { return nil }
+        return parent
+    }
+
+    private init(start: NetworkInspector.Start, source: URLSessionTask) {
+        self.start = start
+        self.source = source
+    }
 
     static func existing(_ task: URLSessionTask) -> VolyTaskObservation? {
         objc_getAssociatedObject(task, &key) as? VolyTaskObservation
@@ -47,10 +95,29 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
 
     /// Attach at most once even after an app suspends and resumes its task.
     static func attach(_ task: URLSessionTask) -> VolyTaskObservation? {
-        guard existing(task) == nil, let request = task.currentRequest ?? task.originalRequest else { return nil }
+        guard existing(task) == nil, let request = task.originalRequest ?? task.currentRequest else { return nil }
+        let parent = parent(of: request)
+        // Foundation turns an inline body into a stream before invoking a
+        // protocol. Export the caller's original request without reading it.
+        let source = request.httpBodyStream != nil ? parent?.source ?? task : task
+        let original = source.originalRequest ?? request
         let item: VolyTaskObservation? = attachLock.withLock {
-            guard existing(task) == nil, let start = NetworkInspector.shared.begin(request) else { return nil }
-            let item = VolyTaskObservation(start: start)
+            guard existing(task) == nil,
+                  let start = NetworkInspector.shared.begin(original, upload: task is URLSessionUploadTask || source is URLSessionUploadTask)
+            else { return nil }
+            let item = VolyTaskObservation(start: start, source: source)
+            if let parent {
+                // Keep every actual attempt, including retries. The wrapper
+                // did not issue another request or apply another mock.
+                let suppress = parent.lock.withLock {
+                    guard !parent.completed else { return false }
+                    item.delayElapsed = parent.delayElapsed
+                    guard !parent.forwarded else { return false }
+                    parent.forwarded = true
+                    return true
+                }
+                if suppress { NetworkInspector.shared.discard(parent.start) }
+            }
             objc_setAssociatedObject(task, &key, item, .OBJC_ASSOCIATION_RETAIN)
             return item
         }
@@ -118,7 +185,7 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
             guard !completed else { return (false, nil) }
             completed = true
             defer { stub = nil }
-            return (true, applied ? stub : nil)
+            return (!forwarded, applied ? stub : nil)
         }
         guard shouldFinish else { return }
         let http = (response ?? task?.response) as? HTTPURLResponse
@@ -132,6 +199,17 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
         NetworkInspector.shared.finish(start, status: http?.statusCode ?? 0,
                                        bytes: max(task?.countOfBytesReceived ?? 0, Int64(data?.count ?? 0)),
                                        error: code, shape: schema, ruleID: confirmed ? appliedStub?.id : nil)
+    }
+}
+
+private extension URLProtocol {
+    // This property is local to the request copy, never an HTTP header.
+    @objc dynamic func voly_request() -> NSURLRequest {
+        let original = voly_request()
+        guard !(self is VolyResponseProtocol), let task, let item = VolyTaskObservation.existing(task),
+              let copy = original.mutableCopy() as? NSMutableURLRequest else { return original }
+        item.markForwarding(copy)
+        return copy.copy() as? NSURLRequest ?? original
     }
 }
 

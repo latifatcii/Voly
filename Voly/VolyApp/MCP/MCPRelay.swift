@@ -51,7 +51,7 @@ nonisolated enum MCPRelay {
 
     private static func shellQuoted(_ text: String) -> String {
         let safe = text.allSatisfy { $0.isLetter || $0.isNumber || "/._-+".contains($0) }
-        return safe ? text : "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return safe ? text : "'" + text.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'"
     }
 
     static var claudeCodeSetupCommand: String {

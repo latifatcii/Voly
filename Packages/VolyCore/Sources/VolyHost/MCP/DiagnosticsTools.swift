@@ -19,8 +19,10 @@ extension MCPToolbox {
             MCPTool(name:"trace_read", title:"Read network activity", description:"Bounded redacted HTTP summaries, latency histogram, repeated routes and coverage. Requires Network summaries.", inputSchema:schema(trace)),
             MCPTool(name:"wait_for_request", title:"Wait for an HTTP event", description:"Wait for a matching completed event after a cursor in the selected process.", inputSchema:schema(trace + [("timeout_ms",integer("250–30000"))])),
             MCPTool(name:"trace_pause", title:"Pause or resume capture", description:"Control local simulator metadata recording.", inputSchema:schema([app,("paused",boolean("Pause if true")),("inspect_json",boolean("Capture JSON keys and types on supported callbacks"))],required:["paused"]), changesApp:true),
+            MCPTool(name:"curl_capture", title:"Capture request details for cURL", description:"Opt in to memory-only request export for one exact debug host. Repeat the action, then use export_curl with a curl_ids event. Disable to erase details. Requires cURL request export, network summaries and full access.", inputSchema:schema([app,("enabled",boolean("Enable capture or erase the buffer")),("host",string("Required when enabled, no scheme or port")),("ttl_seconds",integer("1–300, default 60"))],required:["enabled"]), changesApp:true),
+            MCPTool(name:"export_curl", title:"Copy an HTTP request as cURL", description:"Return a shell-quoted command without executing it. Sensitive fields are filtered. Other data may be private. Review before use. Requires cURL request export and network summaries.", inputSchema:schema([app,("id",integer("Event number listed in curl_ids"))],required:["id"])),
             MCPTool(name:"trace_clear", title:"Clear recorded requests", description:"Remove buffered network events.", inputSchema:schema([app]), changesApp:true),
-            MCPTool(name:"capture_launch", title:"Relaunch with startup capture", description:"Restart the selected debug app for early network inspection. Refresh list_apps for the new process.",inputSchema:schema([app]),changesApp:true),
+            MCPTool(name:"capture_launch", title:"Relaunch with startup capture", description:"Restart an app and verify startup capture. Choose app, or for a running iOS app without an agent supply both bundle_id and simulator from list_apps. Refresh list_apps for the new process.",inputSchema:schema([app,("bundle_id",string("Running iOS bundle without an agent")),("simulator",string("Exact simulator UDID for bundle_id"))]),changesApp:true),
             MCPTool(name:"mock_set", title:"Simulate an HTTP response", description:"Set one short-lived exact test route. Requires network simulation permission.",inputSchema:schema([app] + rule,required:target),changesApp:true),
             MCPTool(name:"mock_clear", title:"Remove response rule", description:"Remove this app’s mock.",inputSchema:schema([app]),changesApp:true),
             MCPTool(name:"throttle",title:"Simulate latency or offline",description:"Delay supported app requests or simulate offline. Zero delay and offline=false restore normal behavior.",inputSchema:schema([app,("delay_ms",integer("0–10000")),("offline",boolean("Simulate offline")),("ttl_seconds",integer("1–300"))]),changesApp:true),
@@ -38,6 +40,9 @@ extension MCPToolbox {
             let permissions = await diagnosticPermissions()
             return .report("Connected · \(tools.count) tools. Permissions apply to the current Voly session.",
                            data:["permissions":permissions, "tools":.int(Int64(tools.count)), "calls":.array(await inspector.diagnosticHistory())])
+        }
+        if name == "capture_launch", args.raw["bundle_id"] != nil || args.raw["simulator"] != nil {
+            return try await captureWithoutAgent(args)
         }
         let app = try await targetApp(args)
         if name == "create_issue_report" || name == "design_diff" {
@@ -89,6 +94,36 @@ extension MCPToolbox {
         default: break
         }
         guard await inspector.allowsNetworkRead else { throw ToolError("Enable Network summaries in AI Agents → Diagnostics.") }
+        if name == "curl_capture" || name == "export_curl" {
+            guard await inspector.allowsRequestExport else {
+                throw ToolError("Enable cURL request export in AI Agents → Diagnostics for this session.")
+            }
+            if name == "export_curl" {
+                guard let id = args.int("id"), id > 0 else { throw ToolError("Select a captured request ID.") }
+                let request = try await debugAction(name, ["id": .int(Int64(id))], app)
+                guard await inspector.allowsRequestExport, await inspector.allowsNetworkRead else {
+                    throw ToolError("Request access was revoked.")
+                }
+                let command = try CurlCommand.render(request)
+                let redacted = request["redacted"] == true
+                return .report(command, data: ["id": .int(Int64(id)), "command": .string(command), "redacted": .bool(redacted)])
+            }
+            guard await inspector.access == .full, let enabled = args.bool("enabled") else {
+                throw ToolError("Provide enabled and allow agents to change the app.")
+            }
+            var input: [String: JSONValue] = ["enabled": .bool(enabled)]
+            if enabled {
+                let ttl = args.int("ttl_seconds") ?? 60
+                guard let host = args.string("host")?.lowercased(), (1...300).contains(ttl),
+                      host.range(of: #"^[a-z0-9][a-z0-9.-]{0,252}\z"#, options: .regularExpression) != nil else {
+                    throw ToolError("Specify one exact hostname without a scheme or port and a lifetime of 1–300 seconds.")
+                }
+                input["host"] = .string(host)
+                input["ttl_seconds"] = .int(Int64(ttl))
+            }
+            let result = try await debugAction(name, input, app)
+            return .report(enabled ? "Capture enabled. Repeat the action and select a new request." : "Request details erased.", data: result)
+        }
         if name == "trace_read" || name == "wait_for_request" || name == "response_contract" {
             return try await trace(name,args,app)
         }
@@ -102,6 +137,33 @@ extension MCPToolbox {
             return result
         } catch {
             await diagnosticsState.release(app.id)
+            throw error
+        }
+    }
+
+    private func captureWithoutAgent(_ args: Arguments) async throws -> MCPToolResult {
+        guard await inspector.allowsDeviceControls, await inspector.allowsNetworkRead, await inspector.access == .full else {
+            throw ToolError("Launch capture needs device controls, network summaries and full editing permission.")
+        }
+        guard args.raw["app"] == nil, let bundle = args.string("bundle_id"),
+              let udid = args.string("simulator"), UUID(uuidString: udid) != nil,
+              bundle.range(of: #"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}\z"#, options: .regularExpression) != nil else {
+            throw ToolError("Use app alone, or provide bundle_id and the exact iOS simulator UDID from list_apps.")
+        }
+        let overview = await inspector.overview()
+        guard let device = overview.simulators.first(where: { $0.platform == .iOS && $0.udid.caseInsensitiveCompare(udid) == .orderedSame }),
+              device.appsWithoutAgent.contains(bundle),
+              !overview.apps.contains(where: { $0.simulatorUDID == device.udid && $0.bundleIdentifier == bundle }) else {
+            throw ToolError("Select a running app without an agent from list_apps, or pass the connected app handle instead.")
+        }
+        let key = LabDevice.lockKey(.iOS, device.udid)
+        guard await lab.reserve(key) else { throw ToolError("Wait for the active device operation.") }
+        do {
+            try await inspector.captureLaunch(bundleIdentifier: bundle, simulatorUDID: device.udid)
+            await lab.release(key)
+            return .text("Verified launch capture for \(bundle) on \(device.name). Refresh list_apps for its handle.")
+        } catch {
+            await lab.release(key)
             throw error
         }
     }

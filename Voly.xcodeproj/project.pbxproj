@@ -25,6 +25,7 @@
 		5BB846A44F879B5622A00FF5 /* VolyLaunchBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 7922C017394C2E32ABB7E01C /* VolyLaunchBridge.m */; };
 		6CBE3658B36661136FFA1556 /* VolyAgentInjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD6EF61EAF01932F91DCAB02 /* VolyAgentInjection.swift */; };
 		2B5CCE9E838D723A2AEF4A81 /* NetworkInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = C76390AB22101CE66C406AC3 /* NetworkInspector.swift */; };
+		AF02CC31EF2758B028287E10 /* RequestExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E5997B82789854553B2E012 /* RequestExport.swift */; };
 		ABEE7E5AFC84C7DB167BD550 /* NetworkTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB35A3314981F177BB647B63 /* NetworkTransport.swift */; };
 		FF91EF8301E8415616D1E858 /* NetworkTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = E820B07318D3D67C3E34DCCD /* NetworkTelemetry.swift */; };
 		6FD85E8FC768AE38E4CC3B1A /* ConstraintNode.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDB09255AAFB6781CDE9D5A7 /* ConstraintNode.swift */; };
@@ -112,6 +113,7 @@
 		ACB8E47009C68ADBB93EF26F /* LocalizedStringIndex.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LocalizedStringIndex.swift; sourceTree = "<group>"; };
 		AD6EF61EAF01932F91DCAB02 /* VolyAgentInjection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VolyAgentInjection.swift; sourceTree = "<group>"; };
 		C76390AB22101CE66C406AC3 /* NetworkInspector.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NetworkInspector.swift; sourceTree = "<group>"; };
+		9E5997B82789854553B2E012 /* RequestExport.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RequestExport.swift; sourceTree = "<group>"; };
 		EB35A3314981F177BB647B63 /* NetworkTransport.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NetworkTransport.swift; sourceTree = "<group>"; };
 		E820B07318D3D67C3E34DCCD /* NetworkTelemetry.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NetworkTelemetry.swift; sourceTree = "<group>"; };
 		AF87691858250B0959D27D12 /* PropValue.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PropValue.swift; sourceTree = "<group>"; };
@@ -300,6 +302,7 @@
 				B4B7299DCC910828A0ED9532 /* VolyAgent.swift */,
 				AD6EF61EAF01932F91DCAB02 /* VolyAgentInjection.swift */,
 				C76390AB22101CE66C406AC3 /* NetworkInspector.swift */,
+				9E5997B82789854553B2E012 /* RequestExport.swift */,
 				EB35A3314981F177BB647B63 /* NetworkTransport.swift */,
 				E820B07318D3D67C3E34DCCD /* NetworkTelemetry.swift */,
 			);
@@ -673,6 +676,7 @@
 				56A16E5A5F1D181E18F792FA /* VolyAgent.swift in Sources */,
 				6CBE3658B36661136FFA1556 /* VolyAgentInjection.swift in Sources */,
 				2B5CCE9E838D723A2AEF4A81 /* NetworkInspector.swift in Sources */,
+				AF02CC31EF2758B028287E10 /* RequestExport.swift in Sources */,
 				ABEE7E5AFC84C7DB167BD550 /* NetworkTransport.swift in Sources */,
 				FF91EF8301E8415616D1E858 /* NetworkTelemetry.swift in Sources */,
 				EA0364947366642CEF3240BF /* UserDefaultsProvider.swift in Sources */,
@@ -746,7 +750,7 @@
 				CLANG_ENABLE_OBJC_ARC = YES;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DYLIB_COMPATIBILITY_VERSION = 1;
 				DYLIB_CURRENT_VERSION = 1;
 				ENABLE_BITCODE = NO;
@@ -760,7 +764,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_DYLIB_INSTALL_NAME = "@rpath/VolyLaunchBridge.dylib";
 				MACH_O_TYPE = mh_dylib;
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				ONLY_ACTIVE_ARCH = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.latifatci.VolyLaunchBridge;
 				PRODUCT_NAME = VolyLaunchBridge;
@@ -779,7 +783,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = SampleApp/SampleApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = BY986JF6MT;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_NSBonjourServices = "_voly-agent._tcp";
@@ -794,7 +798,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.latifatci.VolySampleApp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -812,7 +816,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = SampleApp/SampleApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = BY986JF6MT;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_NSBonjourServices = "_voly-agent._tcp";
@@ -827,7 +831,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.latifatci.VolySampleApp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -967,7 +971,7 @@
 				CODE_SIGN_ENTITLEMENTS = Voly/Voly.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = BY986JF6MT;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -979,7 +983,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.latifatci.Voly;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -1000,7 +1004,7 @@
 				CODE_SIGN_ENTITLEMENTS = Voly/Voly.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = BY986JF6MT;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -1012,7 +1016,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.latifatci.Voly;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -1035,7 +1039,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEFINES_MODULE = YES;
 				DYLIB_COMPATIBILITY_VERSION = 1;
 				DYLIB_CURRENT_VERSION = 1;
@@ -1056,7 +1060,7 @@
 					"@loader_path",
 				);
 				MACH_O_TYPE = mh_dylib;
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				ONLY_ACTIVE_ARCH = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.latifatci.VolyAgent;
 				PRODUCT_NAME = VolyAgent;
@@ -1082,7 +1086,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEFINES_MODULE = YES;
 				DYLIB_COMPATIBILITY_VERSION = 1;
 				DYLIB_CURRENT_VERSION = 1;
@@ -1099,7 +1103,7 @@
 					"@loader_path",
 				);
 				MACH_O_TYPE = mh_dylib;
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				ONLY_ACTIVE_ARCH = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.latifatci.VolyAgent;
 				PRODUCT_NAME = VolyAgent;
@@ -1126,7 +1130,7 @@
 				CLANG_ENABLE_OBJC_ARC = YES;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DYLIB_COMPATIBILITY_VERSION = 1;
 				DYLIB_CURRENT_VERSION = 1;
 				ENABLE_BITCODE = NO;
@@ -1136,7 +1140,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_DYLIB_INSTALL_NAME = "@rpath/VolyLaunchBridge.dylib";
 				MACH_O_TYPE = mh_dylib;
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				ONLY_ACTIVE_ARCH = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.latifatci.VolyLaunchBridge;
 				PRODUCT_NAME = VolyLaunchBridge;

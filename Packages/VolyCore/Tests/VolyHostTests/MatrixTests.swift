@@ -1,4 +1,5 @@
 import XCTest
+@preconcurrency import AVFoundation
 import VolyModels
 import VolyProtocol
 @testable import VolyHost
@@ -62,6 +63,11 @@ private actor MatrixInspector: MCPInspecting {
         followsAppearance = appearance
     }
 
+    func useSystemLanguage() {
+        language = nil
+        direction = .system
+    }
+
     func apps() async -> [MCPApp] { [app] }
     func overview() async -> MCPOverview { .init(simulators: [], apps: [app]) }
     func selection() async -> (appID: String, viewID: ObjectID)? { nil }
@@ -91,7 +97,7 @@ private actor MatrixInspector: MCPInspecting {
         case .localizationState: break
         default: throw ToolError("Unexpected command")
         }
-        return .localization(.init(available: ["en", "fr"].map { .init(code: $0, displayName: $0, isRightToLeft: false) },
+        return .localization(.init(available: ["en", "fr", "ar"].map { .init(code: $0, displayName: $0, isRightToLeft: $0 == "ar") },
                                   developmentLanguage: "en", systemLanguage: "en", activeOverride: language,
                                   layoutDirectionMode: direction, isLayoutRightToLeft: direction == .rightToLeft,
                                   interceptedLookups: [], lastRefresh: nil))
@@ -137,6 +143,36 @@ final class MatrixTests: XCTestCase {
         XCTAssertEqual(row["audit"]?["skipped"], 1)
         XCTAssertEqual(row["audit"]?["violations"], 0)
         XCTAssertEqual(row["audit"]?["passed"], 0)
+        XCTAssertEqual(row["requested"]?["appearance"], "dark")
+        XCTAssertEqual(row["appearance"], "light")
+        XCTAssertTrue(row["label"]?.stringValue?.contains("dark requested, light shown") == true)
+        XCTAssertEqual(row["observedAudit"]?["violations"], 1)
+        XCTAssertEqual(result?.structuredContent?["violations"], 0)
+        XCTAssertEqual(result?.structuredContent?["restored"], true)
+    }
+
+    func testRTLWithSystemLanguageRestoresOriginalDirection() async throws {
+        let mock = MatrixInspector(controls: false)
+        await mock.useSystemLanguage()
+        let result = await mock.toolbox().call("run_ui_matrix", arguments: ["rtl":true, "config":checks])
+        let row = try XCTUnwrap(result?.structuredContent?["results"]?.arrayValue?.first)
+        XCTAssertEqual(row["direction"], "RTL")
+        XCTAssertEqual(row["language"], "en")
+        XCTAssertEqual(row["audit"]?["violations"], 1)
+        let language = await mock.language, mode = await mock.direction
+        XCTAssertNil(language)
+        XCTAssertEqual(mode, .system)
+    }
+
+    func testLanguageImpliedRTLIsVerifiedAgainstObservedLayout() async throws {
+        let mock = MatrixInspector(controls: false)
+        let result = await mock.toolbox().call("run_ui_matrix", arguments: ["languages":["ar"], "config":checks])
+        let row = try XCTUnwrap(result?.structuredContent?["results"]?.arrayValue?.first)
+        XCTAssertEqual(row["direction"], "LTR")
+        XCTAssertEqual(row["partial"], true)
+        XCTAssertEqual(row["audit"]?["skipped"], 1)
+        XCTAssertNil(row["observedAudit"])
+        XCTAssertEqual(result?.structuredContent?["restored"], true)
     }
 
     func testDeviceControlRequiresFullAccessAndDevicePermissionEvenWithTemporaryGrant() async {
@@ -318,9 +354,159 @@ final class MatrixTests: XCTestCase {
         let commands = await mock.commands
         XCTAssertEqual(try Data(contentsOf: movie), Data("mp4".utf8))
         XCTAssertEqual(commands.count, 3)
+        XCTAssertEqual(Array(commands[0].dropLast()), ["-s", "emulator-5554", "shell", "screenrecord", "--time-limit", "3"])
         XCTAssertEqual(commands.first?.last, "/sdcard/" + movie.lastPathComponent)
         XCTAssertEqual(commands[1].suffix(2), [commands[0].last!, movie.path])
         XCTAssertEqual(commands[2].suffix(3), ["rm","-f",commands[0].last!])
+    }
+
+    func testRecordingUsesAnAndroidPhysicalIDWithoutRoundingAndRejectsInvalidInput() async throws {
+        let mock = MatrixInspector(android: true)
+        let tools = mock.toolbox()
+        for value: JSONValue in [1, true, .null, "", "-1", "+3", "2\n", "1;exit", "external", "18446744073709551616"] {
+            let result = await tools.call("device_control", arguments: ["action":"record", "seconds":1, "display":value])
+            XCTAssertEqual(result?.isError, true, result?.text ?? "")
+        }
+        let device = try LabDevice(app: mock.app) { _, args, _ in try await mock.execute(args) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let display = "4619827677550801152"
+        _ = try await device.record(seconds: 1, display: display, movies: root)
+        let commands = await mock.commands
+        XCTAssertEqual(commands.count, 3)
+        XCTAssertEqual(Array(commands[0].dropLast()), ["-s", "emulator-5554", "shell", "screenrecord", "--time-limit", "1", "--display-id", display])
+    }
+
+    /// A local stand-in for simctl that only finalizes on SIGINT. It refuses
+    /// ambiguous display selection just as a dual-screen Simulator does.
+    private func simulatorRecorder(in root: URL) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let script = root.appendingPathComponent("fake-simctl")
+        let source = #"""
+        #!/bin/sh
+        case "$6" in
+            --display=primary|--display=primary-1|--display=internal) ;;
+            *) echo 'Invalid display. Expected internal or external.' >&2; exit 1 ;;
+        esac
+        : > "$7"
+        if [ -f "$0.legacy" ] && [ "$6" = "--display=primary" ]; then
+            echo 'Invalid display. Expected internal or external.' >&2; exit 1
+        fi
+        trap 'printf "%s\n" "$@" > "$7.args"; cp "$0.mov" "$7"; exit $?' INT
+        trap 'exit 1' TERM
+        echo 'Recording started' >&2
+        while true; do sleep 0.05; done
+        """#
+        try Data(source.utf8).write(to: script)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        return script
+    }
+
+    /// A local H.264 clip, without requiring ffmpeg or a running simulator.
+    private func writeFrames(_ milliseconds: [Int64], to movie: URL) async throws {
+        let writer = try AVAssetWriter(outputURL: movie, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 160, AVVideoHeightKey: 128
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        writer.add(input)
+        guard writer.startWriting() else { throw ToolError("Cannot start the video fixture.") }
+        writer.startSession(atSourceTime: .zero)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        for time in milliseconds {
+            var image: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 160, 128, kCVPixelFormatType_32BGRA, nil, &image)
+            let frame = try XCTUnwrap(image)
+            CVPixelBufferLockBaseAddress(frame, [])
+            memset(CVPixelBufferGetBaseAddress(frame), Int32(time % 255), CVPixelBufferGetDataSize(frame))
+            CVPixelBufferUnlockBaseAddress(frame, [])
+            while !input.isReadyForMoreMediaData, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard input.isReadyForMoreMediaData, adaptor.append(frame, withPresentationTime: CMTime(value: time, timescale: 1000))
+            else { throw ToolError("Cannot write a video fixture frame.") }
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+    }
+
+    func testStaticTailPreservesEveryOriginalFrameTimestamp() async throws {
+        let movie = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: movie) }
+        func frameTimes() async throws -> [Double] {
+            let asset = AVURLAsset(url: movie)
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            let track = try XCTUnwrap(tracks.first)
+            let reader = try AVAssetReader(asset: asset)
+            let source = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            reader.add(source)
+            XCTAssertTrue(reader.startReading())
+            var times: [Double] = []
+            while let sample = source.copyNextSampleBuffer() {
+                if sample.numSamples > 0 { times.append(sample.presentationTimeStamp.seconds) }
+            }
+            return times
+        }
+        try await writeFrames([0, 100, 250, 450], to: movie)
+        let before = try await frameTimes()
+        XCTAssertEqual(before.count, 4)
+        try await LabDevice.preserveRecordingDuration(movie, seconds: 3)
+        let after = try await frameTimes()
+        XCTAssertEqual(before, after)
+        let duration = try await AVURLAsset(url: movie).load(.duration)
+        XCTAssertEqual(duration.seconds, 3, accuracy: 0.01)
+    }
+
+    func testDuoRecordingTargetsPrimaryOrChosenScreenAndSupportsLegacySimctl() async throws {
+        let mock = MatrixInspector()
+        let device = try LabDevice(app: mock.app)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let script = try simulatorRecorder(in: root)
+        try await writeFrames([0], to: script.appendingPathExtension("mov"))
+        let first = try await device.record(seconds: 1, movies: root, simulatorTool: script)
+        let second = try await device.record(seconds: 1, display: "primary-1", movies: root, simulatorTool: script)
+        try Data().write(to: script.appendingPathExtension("legacy"))
+        let legacy = try await device.record(seconds: 1, movies: root, simulatorTool: script)
+        for (movie, display) in [(first, "primary"), (second, "primary-1"), (legacy, "internal")] {
+            let duration = try await AVURLAsset(url: movie).load(.duration)
+            XCTAssertEqual(duration.seconds, 1, accuracy: 0.01)
+            let args = try String(contentsOf: movie.appendingPathExtension("args"), encoding: .utf8).split(separator: "\n").map(String.init)
+            XCTAssertEqual(args, ["simctl", "io", device.id, "recordVideo", "--codec=h264", "--display=\(display)", movie.path])
+            XCTAssertEqual(try fm.attributesOfItem(atPath: movie.path)[.posixPermissions] as? Int, 0o600)
+            XCTAssertFalse(fm.fileExists(atPath: movie.path + ".log"))
+        }
+    }
+
+    func testSimulatorRecordingRejectsWrongScreenAndCleansUpAfterAccessExpires() async throws {
+        let mock = MatrixInspector()
+        let device = try LabDevice(app: mock.app)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let script = try simulatorRecorder(in: root)
+        let folder = root.appendingPathComponent("Voly")
+        for display in ["--force", "primary\n", "", "disconnected"] {
+            do {
+                _ = try await device.record(seconds: 1, display: display, movies: root, simulatorTool: script)
+                XCTFail("Should never switch away from a requested screen")
+            } catch let error as ToolError {
+                if display == "disconnected" { XCTAssertTrue(error.message.contains("disconnected")) }
+                else { XCTAssertFalse(fm.fileExists(atPath: folder.path)) }
+            }
+        }
+        do {
+            _ = try await device.record(seconds: 2, movies: root, simulatorTool: script) {
+                if try !FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty { throw ToolError("Access expired") }
+            }
+            XCTFail("Recording was kept after access expired")
+        } catch let error as ToolError {
+            XCTAssertEqual(error.message, "Access expired")
+        }
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: folder.path).isEmpty)
     }
 
     func testRevokingRecordingAccessDiscardsTheEmulatorFileBeforePull() async throws {

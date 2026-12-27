@@ -227,10 +227,19 @@ struct InspectionLabPanel: View {
                                  color: failed > 0 ? VolyTheme.danger : partial ? VolyTheme.warning : VolyTheme.ok)
                         Text(row["audit"]?["summary"]?.stringValue ?? "").foregroundStyle(VolyTheme.dim)
                             .fixedSize(horizontal: false, vertical: true)
+                        if let observed = row["observedAudit"]?["summary"]?.stringValue {
+                            Text("Observed \(row["appearance"]?.stringValue ?? "theme") · \(observed)")
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let notes = row["notes"]?.arrayValue?.compactMap(\.stringValue), !notes.isEmpty {
+                            Text(notes.joined(separator: "\n")).font(VolyTheme.small)
+                                .foregroundStyle(VolyTheme.warning).fixedSize(horizontal: false, vertical: true)
+                        }
                         if row["app"]?.stringValue == session.state.activePeerID {
                             HStack {
                                 Button("Rerun") { replay(row, report: false) }
                                 Button("Report") { replay(row, report: true) }
+                                    .disabled(row["observedAudit"] != nil)
                                     .help("Rerun this variant with a masked screenshot before restoring settings")
                             }.buttonStyle(VolyTextButtonStyle()).disabled(model.busy != nil)
                         }

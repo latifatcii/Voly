@@ -42,6 +42,7 @@ final class MCPService {
     /// Diagnostics scopes deliberately expire when Voly quits or access is disabled.
     enum Scope: String, CaseIterable {
         case network = "Network summaries"
+        case requestExport = "cURL request export"
         case changes = "Network simulation"
         case device = "Simulator controls"
         case console = "App console"
@@ -151,6 +152,8 @@ final class MCPSessionBridge: MCPInspecting {
 
     var allowsNetworkRead: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.network) == true) } }
 
+    var allowsRequestExport: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.requestExport) == true) } }
+
     var allowsNetworkChanges: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.changes) == true) } }
 
     var allowsConsole: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.console) == true) } }
@@ -258,7 +261,11 @@ final class MCPSessionBridge: MCPInspecting {
             try await session.android.relaunch(package: bundleIdentifier, on: simulatorUDID)
             return
         }
-        try await session.simulators.relaunch(bundleIdentifier: bundleIdentifier, on: simulatorUDID)
+        let previousPID = session.connections.peers.first {
+            $0.bundleIdentifier == bundleIdentifier && $0.deviceUDID == simulatorUDID
+        }?.pid
+        try await session.simulators.relaunch(bundleIdentifier: bundleIdentifier, on: simulatorUDID,
+                                              replacing: previousPID)
     }
 
     func captureDisplay(of app: MCPApp) async throws -> Data? {
@@ -267,20 +274,37 @@ final class MCPSessionBridge: MCPInspecting {
     }
 
     func launch(_ app: MCPApp, arguments: [String]) async throws {
+        try await launch(app, arguments: arguments, capture: false)
+    }
+
+    private func launch(_ app: MCPApp, arguments: [String], capture: Bool) async throws {
         guard let session, let bundle = app.bundleIdentifier, let serial = app.simulatorUDID, let pid = app.pid,
-              (await apps()).contains(where: { $0.id == app.id && $0.pid == pid }) else {
+              (await apps()).contains(where: {
+                  $0.id == app.id && $0.pid == pid && $0.bundleIdentifier == bundle &&
+                      $0.simulatorUDID == serial && $0.platform == app.platform
+              }) else {
             throw InspectorError.unavailable("Choose a connected simulator app.")
         }
         if app.platform == .android {
             try await session.android.captureLaunch(package: bundle, on: serial, pid: pid, arguments: arguments)
+            await session.refreshDiscovery()
         } else {
-            try await session.simulators.relaunch(bundleIdentifier: bundle, on: serial, arguments: arguments)
+            try await session.simulators.relaunch(bundleIdentifier: bundle, on: serial, arguments: arguments,
+                                                  replacing: pid, capture: capture)
         }
-        await session.refreshDiscovery()
+    }
+
+    func captureLaunch(bundleIdentifier: String, simulatorUDID: String) async throws {
+        guard let session, let device = session.simulators.simulators.first(where: { $0.id == simulatorUDID }),
+              let running = device.runningApps.first(where: { !$0.isInstrumented && $0.bundleIdentifier == bundleIdentifier }) else {
+            throw InspectorError.unavailable("The app changed. Refresh list_apps before capturing launch.")
+        }
+        try await session.simulators.relaunch(bundleIdentifier: bundleIdentifier, on: simulatorUDID,
+                                              replacing: running.pid, capture: true)
     }
 
     func captureLaunch(_ app: MCPApp) async throws {
-        try await launch(app, arguments: [])
+        try await launch(app, arguments: [], capture: true)
     }
 
     func diagnosticHistory() async -> [JSONValue] {

@@ -59,9 +59,12 @@ struct LocalizedStringIndex {
     func resolve(_ text: String, lookup: (Entry) -> String?) -> Resolution {
         let matches = entries(displaying: text)
         guard !matches.isEmpty else { return .unknown }
-        let translations = Set(matches.compactMap(lookup))
+        let translations = matches.compactMap(lookup)
         guard let only = translations.first else { return .unknown }
-        return translations.count == 1 ? .translated(only) : .ambiguous
+        // A missing translation on one of two matching keys is not proof
+        // that the other key is the one the app used.
+        guard translations.count == matches.count, translations.allSatisfy({ $0 == only }) else { return .ambiguous }
+        return .translated(only)
     }
 }
 #endif

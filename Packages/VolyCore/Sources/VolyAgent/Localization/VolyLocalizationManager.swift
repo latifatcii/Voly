@@ -29,6 +29,12 @@ public final class VolyLocalizationManager {
     public static let didChangeNotification = Notification.Name("VolyLocalizationDidChangeNotification")
 
     private var layoutDirectionMode: LayoutDirectionMode = .system
+    private struct WindowDirection {
+        weak var window: UIWindow?
+        let original: UITraitEnvironmentLayoutDirection?
+        var applied: UITraitEnvironmentLayoutDirection
+    }
+    private var windowDirections: [ObjectIdentifier: WindowDirection] = [:]
     private var lastRefresh: LocalizationRefreshResult?
     /// Languages whose strings may currently be on screen: the app's own
     /// resolution plus every override applied this session.
@@ -49,7 +55,8 @@ public final class VolyLocalizationManager {
             systemLanguage: Bundle.main.preferredLocalizations.first,
             activeOverride: LocalizationHooks.store.language,
             layoutDirectionMode: layoutDirectionMode,
-            isLayoutRightToLeft: Self.appWindows().first?.effectiveUserInterfaceLayoutDirection == .rightToLeft,
+            isLayoutRightToLeft: (VolyNavigationController.visibleAppView ?? Self.appWindows().first)?
+                .effectiveUserInterfaceLayoutDirection == .rightToLeft,
             interceptedLookups: LocalizationHooks.intercepted.withLock { $0 },
             lastRefresh: lastRefresh
         )
@@ -90,14 +97,17 @@ public final class VolyLocalizationManager {
         if displayedLanguages.isEmpty, let system = Bundle.main.preferredLocalizations.first {
             displayedLanguages.insert(system)
         }
-        if let previous = LocalizationHooks.store.language { displayedLanguages.insert(previous) }
+        let previous = LocalizationHooks.store.language
+        if let previous { displayedLanguages.insert(previous) }
 
         LocalizationHooks.store.setLanguage(request.language)
-        layoutDirectionMode = request.language == nil ? .system : request.layoutDirectionMode
+        // Explicit RTL/LTR also applies when retaining the system language.
+        layoutDirectionMode = request.language == nil && request.layoutDirectionMode == .followLanguage
+            ? .system : request.layoutDirectionMode
         applyLayoutDirection()
         log.notice("localization override → \(request.language ?? "none", privacy: .public), layout \(self.layoutDirectionMode.rawValue, privacy: .public)")
 
-        lastRefresh = request.refreshUI ? refreshVisibleUI() : nil
+        lastRefresh = request.refreshUI && (previous != nil || request.language != nil) ? refreshVisibleUI() : nil
         NotificationCenter.default.post(
             name: Self.didChangeNotification,
             object: nil,
@@ -129,13 +139,33 @@ public final class VolyLocalizationManager {
                 Locale.Language(identifier: $0).characterDirection == .rightToLeft ? .rightToLeft : .leftToRight
             }
         }
-        for window in Self.appWindows() {
-            if let direction {
-                window.traitOverrides.layoutDirection = direction
-            } else {
-                window.traitOverrides.remove(UITraitLayoutDirection.self)
+        guard let direction else {
+            for saved in windowDirections.values {
+                guard let window = saved.window,
+                      window.traitOverrides.contains(UITraitLayoutDirection.self),
+                      window.traitOverrides.layoutDirection == saved.applied else { continue }
+                if let original = saved.original { window.traitOverrides.layoutDirection = original }
+                else { window.traitOverrides.remove(UITraitLayoutDirection.self) }
+                window.setNeedsLayout()
+                window.layoutIfNeeded()
             }
+            windowDirections.removeAll()
+            return
+        }
+        windowDirections = windowDirections.filter { $0.value.window != nil }
+        for window in Self.appWindows() {
+            let key = ObjectIdentifier(window)
+            let current = window.traitOverrides.contains(UITraitLayoutDirection.self)
+                ? window.traitOverrides.layoutDirection : nil
+            if var saved = windowDirections[key], current == saved.applied {
+                saved.applied = direction
+                windowDirections[key] = saved
+            } else {
+                windowDirections[key] = WindowDirection(window: window, original: current, applied: direction)
+            }
+            window.traitOverrides.layoutDirection = direction
             window.setNeedsLayout()
+            window.layoutIfNeeded()
         }
     }
 
@@ -168,9 +198,13 @@ public final class VolyLocalizationManager {
         if let system = Bundle.main.preferredLocalizations.first { languages.insert(system) }
         for bundle in bundles {
             bundlesByPath[bundle.bundlePath] = bundle
-            for language in languages {
-                guard let name = LocalizationOverrideStore.bestLocalization(in: bundle.localizations, for: language)
-                else { continue }
+            // Frameworks and resource bundles can have a different preferred
+            // language or development language from the main executable.
+            var sources = languages.union(bundle.preferredLocalizations)
+            if let development = bundle.developmentLocalization { sources.insert(development) }
+            var names = Set(sources.flatMap { LocalizationOverrideStore.candidates(in: bundle.localizations, for: $0) })
+            if bundle.localizations.contains("Base") { names.insert("Base") }
+            for name in names {
                 for (table, strings) in LocalizedStringIndex.tables(in: bundle, localization: name) {
                     index.add(strings: strings, table: table, bundlePath: bundle.bundlePath)
                 }
@@ -181,7 +215,14 @@ public final class VolyLocalizationManager {
         func translate(_ text: String?) -> String? {
             guard let text, !text.isEmpty else { return nil }
             let resolution = index.resolve(text) { entry in
-                bundlesByPath[entry.bundlePath]?.localizedString(forKey: entry.key, value: nil, table: entry.table)
+                guard let bundle = bundlesByPath[entry.bundlePath] else { return nil }
+                let targets = LocalizationHooks.store.language == nil ? [bundle] : LocalizationHooks.store.overrideBundles(for: bundle)
+                let missing = LocalizationHooks.missing as String
+                for target in targets {
+                    let value = target.localizedString(forKey: entry.key, value: missing, table: entry.table)
+                    if value != missing { return value }
+                }
+                return nil
             }
             switch resolution {
             case .unknown:
@@ -210,8 +251,9 @@ public final class VolyLocalizationManager {
                 window.setNeedsLayout()
             }
             if counts.unresolved > 0 {
-                notes.append("Text built with format arguments, plural rules, or in SwiftUI is not rewritten in place; it updates when its screen is rebuilt.")
+                notes.append("Unmatched text was left intact. Check for missing translations, server text, formatting or SwiftUI views that need rebuilding.")
             }
+            if counts.ambiguous > 0 { notes.append("Multiple keys matched the same text without a single confirmed translation.") }
         }
         log.notice("localization refresh: \(counts.updated) updated, \(counts.unresolved) unresolved, \(counts.ambiguous) ambiguous")
         return LocalizationRefreshResult(
@@ -359,7 +401,7 @@ private enum LocalizationHooks {
                 let original = unsafeBitCast(method_getImplementation(method), to: Lookup.self)
                 let replacement: @convention(block) (Bundle, NSString?, NSString?, NSString?) -> NSString? = {
                     bundle, key, value, table in
-                    if key != nil, let lproj = store.overrideBundle(for: bundle) {
+                    for lproj in store.overrideBundles(for: bundle) where key != nil {
                         // Ask the language's own bundle; the sentinel tells a
                         // real translation apart from "key not in this table".
                         let hit = original(lproj, selector, key, missing, table)
@@ -379,9 +421,9 @@ private enum LocalizationHooks {
                 let original = unsafeBitCast(method_getImplementation(method), to: LookupWithLocalizations.self)
                 let replacement: @convention(block) (Bundle, NSString?, NSString?, NSString?, NSArray?) -> NSString? = {
                     bundle, key, value, table, localizations in
-                    if key != nil, let lproj = store.overrideBundle(for: bundle) {
-                        let name = lproj.bundleURL.deletingPathExtension().lastPathComponent
-                        let hit = original(bundle, listSelector, key, missing, table, [name] as NSArray)
+                    let names = store.overrideBundles(for: bundle).map { $0.bundleURL.deletingPathExtension().lastPathComponent }
+                    if key != nil, !names.isEmpty {
+                        let hit = original(bundle, listSelector, key, missing, table, names as NSArray)
                         if let hit, !hit.isEqual(to: missing as String) { return hit }
                     }
                     return original(bundle, listSelector, key, value, table, localizations)

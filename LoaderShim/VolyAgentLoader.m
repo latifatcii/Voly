@@ -12,6 +12,7 @@
 #import "VolyAgentLoader.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -39,8 +40,17 @@ static void VolyAgentLoader_Install(void) {
     // Register before the app constructs its sessions. Do not move any of the
     // UIKit bootstrap into this path; it still requires didFinishLaunching.
     @autoreleasepool {
-        if ([NSProcessInfo.processInfo.arguments containsObject:@"--voly-agent-enabled"]) {
+        NSProcessInfo *process = NSProcessInfo.processInfo;
+        if ([process.arguments containsObject:@"--voly-agent-enabled"]) {
             return;
+        }
+        // Two simulator launch tools may each supply a different staged copy.
+        // A static flag is local to a dylib. The selector and process object
+        // are shared, so only one copy installs observers and URLSession hooks.
+        const void *key = (const void *)sel_registerName("volyAgentLoaderInstalled");
+        @synchronized (process) {
+            if (objc_getAssociatedObject(process, key)) return;
+            objc_setAssociatedObject(process, key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         voly_agent_install_network();
     }

@@ -14,6 +14,7 @@ final class NetworkInspector: @unchecked Sendable {
     private var paused = false
     private var inspectJSON = false
     private var schemaGeneration = 0
+    private var export: RequestExport?
     private var mock: Rule?
     private var throttle: Throttle?
     private let capacity: Int
@@ -49,6 +50,7 @@ final class NetworkInspector: @unchecked Sendable {
         let delay: Int
         let epoch: Int?
         let schemaEpoch: Int?
+        let ticket: UUID?
         let time = ContinuousClock.now
         let wall = Int64(Date().timeIntervalSince1970 * 1000)
     }
@@ -82,7 +84,7 @@ final class NetworkInspector: @unchecked Sendable {
             if part.isEmpty { return "" }
             guard part.utf8.count <= 32 else { return ":id" }
             let text = String(part)
-            let lower = text.lowercased()
+            let lower = (text.removingPercentEncoding ?? text).lowercased()
             if sensitive.contains(where: lower.contains) || ["reset", "invite", "verify", "magic-link"].contains(lower) {
                 hideRest = true
                 return ":id"
@@ -123,21 +125,30 @@ final class NetworkInspector: @unchecked Sendable {
         return String(decoding: result, as: UTF8.self)
     }
 
-    func begin(_ request: URLRequest) -> Start? {
+    func begin(_ request: URLRequest, upload: Bool = false) -> Start? {
         guard let url = request.url, let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host?.lowercased() else { return nil }
         let method = request.httpMethod?.uppercased() ?? "GET"
         let path = url.path(percentEncoded: true)
         let raw = path.isEmpty ? "/" : path
-        let (enabled, delay, epoch, schemaEpoch) = lock.withLock { () -> (Bool, Int, Int?, Int?) in
+        let (enabled, delay, epoch, schemaEpoch, ticket) = lock.withLock { () -> (Bool, Int, Int?, Int?, UUID?) in
             prune()
             return (!paused || mock?.active == true || throttle != nil, throttle?.delay ?? 0,
-                    paused ? nil : generation, inspectJSON && !paused ? schemaGeneration : nil)
+                    paused ? nil : generation, inspectJSON && !paused ? schemaGeneration : nil,
+                    paused ? nil : export?.reserve(for: host))
         }
         guard enabled else { return nil }
+        if let ticket {
+            let details = RequestExport.sanitized(request, upload: upload)
+            lock.withLock { export?.stage(ticket, details) }
+        }
         return Start(method: Self.methods.contains(method) ? method : "OTHER",
                      host: String(host.prefix(253)), path: Self.route(raw), delay: delay,
-                     epoch: epoch, schemaEpoch: schemaEpoch)
+                     epoch: epoch, schemaEpoch: schemaEpoch, ticket: ticket)
+    }
+
+    func discard(_ start: Start) {
+        if let ticket = start.ticket { lock.withLock { export?.discard(ticket) } }
     }
 
     func shouldInspectJSON(_ start: Start) -> Bool {
@@ -168,6 +179,7 @@ final class NetworkInspector: @unchecked Sendable {
     }
 
     private func prune() {
+        if let current = export, current.expiry <= .now { export = nil }
         if let current = mock, current.expires <= .now { mock = nil }
         if let current = throttle, current.expires <= .now { throttle = nil }
     }
@@ -187,15 +199,19 @@ final class NetworkInspector: @unchecked Sendable {
             if let error { item["error"] = "URL error \(error)" }
             if let ruleID { item["rule_id"] = ruleID }
             if let shape, inspectJSON, start.schemaEpoch == schemaGeneration { item["shape"] = shape }
-            if events.count >= capacity { events.removeFirst(); dropped += 1 }
+            if let ticket = start.ticket { export?.complete(ticket, event: serial) }
+            if events.count >= capacity {
+                if let oldest = events.removeFirst()["id"] as? Int { export?.discard(oldest) }
+                dropped += 1
+            }
             events.append(item)
         }
     }
 
     private struct Options: Decodable {
-        var after, limit, status, delay_ms, ttl_seconds: Int?
+        var id, after, limit, status, delay_ms, ttl_seconds: Int?
         var method, host, path, body, rule_id: String?
-        var paused, once, timeout, offline, inspect_json: Bool?
+        var enabled, paused, once, timeout, offline, inspect_json: Bool?
     }
 
     func handle(_ name: String, _ json: String) -> String {
@@ -212,7 +228,25 @@ final class NetworkInspector: @unchecked Sendable {
             }
             switch name {
             case "trace_read": break
+            case "curl_capture":
+                guard let enabled = args.enabled else { return ["error": "Specify enabled."] }
+                if !enabled { export = nil; return ["enabled": false] }
+                guard !paused, let host = args.host?.lowercased(), host.utf8.count <= 253,
+                      host.range(of: #"^[a-z0-9][a-z0-9.-]{0,252}\z"#, options: .regularExpression) != nil else {
+                    return ["error": "Resume capture and provide one exact host without a scheme or port."]
+                }
+                export = RequestExport(host: host, seconds: ttl)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(ttl)) { [weak self] in
+                    self?.lock.withLock { self?.prune() }
+                }
+                return ["enabled": true, "host": host, "ttl_seconds": ttl]
+            case "export_curl":
+                guard let id = args.id, let request = export?.request(id) else {
+                    return ["error": "No request details. Enable cURL for the host and repeat the action before expiry."]
+                }
+                return request
             case "trace_clear":
+                export = nil
                 events.removeAll(keepingCapacity: true)
                 dropped = 0
                 clearedThrough = serial
@@ -220,6 +254,7 @@ final class NetworkInspector: @unchecked Sendable {
             case "trace_pause":
                 guard let flag = args.paused else { return ["error": "Provide paused."] }
                 if flag != paused { generation += 1 }
+                if flag { export = nil }
                 paused = flag
                 if let inspect = args.inspect_json, inspect != inspectJSON {
                     inspectJSON = inspect
@@ -267,9 +302,15 @@ final class NetworkInspector: @unchecked Sendable {
             } else { rows = Array(events.suffix(limit)) }
             var state: [String: Any] = [
                 "events": rows, "cleared_through": clearedThrough, "dropped": dropped, "paused": paused, "inspect_json": inspectJSON,
+                "observer_installed": NetworkTransport.observerInstalled,
                 "coverage": "Simulator URLSession HTTP(S) tasks since launch. Redirects are combined. Optional JSON schema for supported callbacks. Background sessions, WebKit, sockets and custom transports may be absent.",
                 "delay_ms": throttle?.delay ?? 0, "offline": throttle?.offline ?? false
             ]
+            if let export {
+                state["curl_host"] = export.host
+                state["curl_ids"] = export.ids
+                state["curl_seconds"] = max(1, Int(ContinuousClock.now.duration(to: export.expiry).components.seconds) + 1)
+            }
             if let mock {
                 state["mock"] = ["method": mock.method, "host": mock.host, "path": Self.route(mock.path),
                                  "hits": mock.hits, "rule_id": mock.stub.id ?? "", "active": mock.active, "status": mock.stub.status]

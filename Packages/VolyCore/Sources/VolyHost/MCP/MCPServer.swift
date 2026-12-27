@@ -108,8 +108,13 @@ public struct MCPToolResult: Sendable, Equatable {
 
 public protocol MCPToolProviding: Sendable {
     var tools: [MCPTool] { get }
+    func listedTools() async -> [JSONValue]
     /// Nil when there is no tool with that name.
     func call(_ name: String, arguments: JSONValue) async -> MCPToolResult?
+}
+
+public extension MCPToolProviding {
+    func listedTools() async -> [JSONValue] { tools.map(\.json) }
 }
 
 /// The Model Context Protocol, server side, for a server that only offers
@@ -182,7 +187,7 @@ public struct MCPServer: Sendable {
             return Self.success(id: id, result: .object([:]))
 
         case "tools/list":
-            return Self.success(id: id, result: ["tools": .array(provider.tools.map(\.json))])
+            return Self.success(id: id, result: ["tools": .array(await provider.listedTools())])
 
         case "tools/call":
             guard let toolName = params["name"]?.stringValue else {

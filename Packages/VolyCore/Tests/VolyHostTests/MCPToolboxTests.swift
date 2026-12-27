@@ -15,6 +15,7 @@ private final class FakeInspector: MCPInspecting, @unchecked Sendable {
     var temporaryWriteTarget: String?
     var showsPreferenceValues = true
     var allowsNetworkRead = false
+    var allowsRequestExport = false
     var allowsNetworkChanges = false
     var allowsDeviceControls = false
     var allowsPerformance = false
@@ -62,6 +63,10 @@ private final class FakeInspector: MCPInspecting, @unchecked Sendable {
     func selection() async -> (appID: String, viewID: ObjectID)? { selected }
     func select(view: ObjectID, in appID: String) async throws { locked { selections.append((view, appID)) } }
     func appDidChange(_ appID: String) async { locked { changedApps.append(appID) } }
+    func captureLaunch(bundleIdentifier: String, simulatorUDID: String) async throws {
+        locked { relaunches.append((bundleIdentifier, simulatorUDID)) }
+    }
+
     func relaunch(bundleIdentifier: String, simulatorUDID: String) async throws {
         locked {
             relaunches.append((bundleIdentifier, simulatorUDID))
@@ -200,7 +205,7 @@ final class MCPToolboxTests: XCTestCase {
         XCTAssertEqual(changing, ["set_property", "set_constraint", "navigate", "set_language", "open_url",
                                   "set_user_default", "relaunch_app", "test_localizations",
                                   "apply_source_change", "undo_changes", "redo_changes", "run_ui_matrix", "device_control",
-                                  "trace_pause", "trace_clear", "capture_launch", "mock_set", "mock_clear",
+                                  "trace_pause", "trace_clear", "curl_capture", "capture_launch", "mock_set", "mock_clear",
                                   "throttle", "response_contract", "run_scenario", "save_link"])
         XCTAssertEqual(Set(MCPToolbox.definitions.map(\.name)).count, MCPToolbox.definitions.count)
     }
@@ -944,6 +949,9 @@ private actor TestNetworkAgent {
         requests.append(input)
         var result: JSONValue = [:]
         switch command.name {
+        case "export_curl":
+            result = ["method":"POST", "url":"https://local.test/orders?item=a&item=b",
+                      "headers":["X-Demo":"O'Brien"], "body":"@literal", "redacted":true]
         case "mock_set": rule = input["rule_id"]?.stringValue
         case "mock_clear":
             if input["rule_id"]?.stringValue == rule { rule = nil }
@@ -981,6 +989,79 @@ extension MCPToolboxTests {
             }
         }
         return agent
+    }
+
+    func test_capture_launch_can_recover_a_running_app_without_an_agent_only_on_the_specified_simulator() async throws {
+        let udid = UUID().uuidString
+        inspector.appList = []
+        inspector.simulators = [MCPSimulator(udid: udid, name: "Duo", runtime: "iOS", integration: "on",
+                                              isIntegrationActive: true, appsWithoutAgent: ["com.example.shop"])]
+        let args: JSONValue = ["bundle_id":"com.example.shop", "simulator":.string(udid)]
+        let denied = try await call("capture_launch", args)
+        XCTAssertTrue(denied.isError)
+        inspector.allowsNetworkRead = true
+        inspector.allowsDeviceControls = true
+        for invalid: JSONValue in [
+            ["bundle_id":"com.example.shop"],
+            ["bundle_id":"com.example.shop","simulator":.string(UUID().uuidString)],
+            ["bundle_id":"com.example.shop","simulator":.string(udid),"app":"other"],
+            ["bundle_id":"com.example.other","simulator":.string(udid)]
+        ] {
+            let result = try await call("capture_launch", invalid)
+            XCTAssertTrue(result.isError)
+        }
+        XCTAssertTrue(inspector.relaunches.isEmpty)
+        let recovered = try await call("capture_launch", args)
+        XCTAssertFalse(recovered.isError, recovered.text)
+        XCTAssertEqual(inspector.relaunches.map(\.1), [udid])
+    }
+
+    func test_curl_has_separate_permission_and_export_does_not_replay_requests() async throws {
+        let agent = useDiagnostics()
+        let capture: JSONValue = ["enabled":true, "host":"local.test"]
+        for name in ["curl_capture", "export_curl"] {
+            let result = try await call(name, name == "curl_capture" ? capture : ["id":1])
+            XCTAssertTrue(result.isError)
+        }
+        inspector.allowsRequestExport = true
+        inspector.accessLevel = .readOnly
+        inspector.temporaryWriteTarget = "one"
+        let denied = try await call("curl_capture", capture)
+        XCTAssertTrue(denied.isError)
+        inspector.accessLevel = .full
+        let wildcard = try await call("curl_capture", ["enabled":true, "host":"*.test"])
+        XCTAssertTrue(wildcard.isError)
+        let ok = try await call("curl_capture", capture)
+        XCTAssertFalse(ok.isError, ok.text)
+        let export = try await call("export_curl", ["id":11])
+        XCTAssertFalse(export.isError, export.text)
+        XCTAssertEqual(export.structuredContent?["redacted"], true)
+        XCTAssertTrue(export.text.contains("--data-raw '@literal'"))
+        XCTAssertTrue(export.text.contains(#"--header 'X-Demo: O'\''Brien'"#))
+        XCTAssertTrue(export.text.contains("'https://local.test/orders?item=a&item=b'"))
+        let commands = await agent.commands
+        XCTAssertEqual(commands, ["curl_capture", "export_curl"])
+    }
+
+    func test_curl_escapes_apostrophes_before_combining_marks() throws {
+        let text = "O'\u{301}Brien"
+        let command = try CurlCommand.render([
+            "method": "POST", "url": "https://local.test",
+            "headers": ["X-Demo": .string(text)], "body": .string(text)
+        ])
+        let escaped = "O'\\''\u{301}Brien"
+        XCTAssertTrue(command.contains("--header 'X-Demo: \(escaped)'"))
+        XCTAssertTrue(command.hasSuffix("--data-raw '\(escaped)'"))
+    }
+
+    func test_curl_refuses_header_file_syntax_newlines_and_non_http_urls() throws {
+        for invalid: JSONValue in [
+            ["method":"GET","url":"file:///tmp/data","headers":[:]],
+            ["method":"GET","url":"https://local.test","headers":["@file":"x"]],
+            ["method":"GET","url":"https://local.test","headers":["X-Test":"foo\nbar"]],
+            ["method":"GET","url":"https://name:secret@local.test","headers":[:]],
+            ["method":"GET","url":"https://local.test","headers":[:],"body":"x\u{0}y"]
+        ] { XCTAssertThrowsError(try CurlCommand.render(invalid)) }
     }
 
     func test_diagnostic_capabilities_are_separate_and_off_by_default() async throws {

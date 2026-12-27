@@ -68,7 +68,7 @@ extension MCPToolbox {
             Check up to 24 combinations of language, appearance, text size, contrast and device. \
             Omitted dimensions keep the current value. Checks use the same config as audit_screen. \
             Device-wide changes require device controls and full write permission. Restores settings \
-            after the run. Activity recreation can change the screen. Check partial rows.
+            after the run. If an app overrides appearance, the requested checks are unverified and +            observedAudit describes the actual theme. Activity recreation can change the screen. Check partial rows.
             """, inputSchema: schema([
                 app, ("config", matrixConfigSchema),
                 ("languages", array(string("A language code from get_app_state."))),
@@ -210,8 +210,9 @@ extension MCPToolbox {
                         notes.append("Language override was not confirmed.")
                         invalid = true
                     }
-                    if plan.forceRTL && state?.isLayoutRightToLeft != true {
-                        notes.append("RTL was not confirmed.")
+                    let expectedRTL = plan.forceRTL ? true : plan.initial?.available.first { $0.code == language }?.isRightToLeft
+                    if let expectedRTL, state?.isLayoutRightToLeft != expectedRTL {
+                        notes.append("The app did not adopt the requested \(expectedRTL ? "RTL" : "LTR") layout.")
                         invalid = true
                     }
                     if let refresh = state?.lastRefresh, refresh.unresolved + refresh.ambiguous > 0 {
@@ -228,11 +229,20 @@ extension MCPToolbox {
                             screen = verified
                         } else { unstable = report }
                     }
-                    for (setting, value) in variant where !setting.matches(value, screen: screen, platform: app.platform) {
-                        notes.append("App did not adopt \(setting.rawValue) \(value).")
-                        invalid = true
+                    let mismatches = variant.filter { !$0.key.matches($0.value, screen: screen, platform: app.platform) }
+                    let appearanceOnly = !invalid && unstable == nil && mismatches.count == 1 && mismatches[.appearance] != nil
+                    for (setting, value) in mismatches {
+                        if setting == .appearance {
+                            notes.append("Requested \(value), but the app displayed \(screen.appearance). Check the app’s theme settings or appearance override.")
+                        } else {
+                            notes.append("App did not adopt \(setting.rawValue) \(value).")
+                        }
                     }
+                    invalid = invalid || !mismatches.isEmpty
                     var report = unstable ?? ScreenAudit.run(screen, platform: app.platform, config: config)
+                    // Preserve actual-screen findings without crediting them
+                    // to an untested theme or double-counting its failures.
+                    let observedAudit = appearanceOnly ? report : nil
                     if invalid {
                         let unknown = report.findings.filter { $0.status != "warning" }.map {
                             AuditFinding(rule: $0.rule, viewID: $0.viewID, identifier: $0.identifier,
@@ -241,7 +251,7 @@ extension MCPToolbox {
                         report = AuditReport(screen, platform: app.platform, findings: unknown, notes: notes, incomplete: true)
                     }
                     try result.append(report, screen: screen, app: app, notes: notes, language: language,
-                                      state: state, variant: variant)
+                                      state: state, variant: variant, observedAudit: observedAudit)
                     if exporting {
                         guard !invalid, let row = result.rows.last, let findings = row["audit"], await inspector.allowsReports else {
                             throw ToolError("The requested condition was not verified. No report was captured.")
@@ -251,7 +261,7 @@ extension MCPToolbox {
                         let export = try await issueReportHTML(request, app, report: findings)
                         result.html = export.structuredContent?["html"]
                     }
-                    if images && !invalid {
+                    if images && (!invalid || appearanceOnly) {
                         guard case .screenshot(let shot) = try await send(.captureScreenshot(.application), to: app),
                               let thumb = MCPImage.fit(png: shot.png, maxDimension: 720) else { throw ToolError("Could not capture the app.") }
                         result.addImage(thumb.png)
@@ -310,14 +320,18 @@ private struct MatrixSummary {
     var partial = false
 
     mutating func append(_ report: AuditReport, screen: ScreenDescription, app: MCPApp, notes: [String],
-                         language: String?, state: LocalizationState?, variant: [DisplaySetting: String]) throws {
+                         language: String?, state: LocalizationState?, variant: [DisplaySetting: String],
+                         observedAudit: AuditReport?) throws {
         let direction = state.map { $0.isLayoutRightToLeft ? "RTL" : "LTR" } ?? "current"
         let language = language ?? state?.activeOverride ?? state?.systemLanguage ?? "current"
         let device = app.simulatorName ?? app.simulatorUDID ?? app.name
         let unit = app.platform == .android ? "dp" : "pt"
         let width = ScreenDescriptionFormatter.number(screen.screenSize.width)
         let height = ScreenDescriptionFormatter.number(screen.screenSize.height)
-        let label = [device, language, direction, screen.appearance, screen.contentSizeCategory, variant[.contrast]]
+        let appearance = variant[.appearance].map { value in
+            value == screen.appearance ? value : "\(value) requested, \(screen.appearance) shown"
+        } ?? screen.appearance
+        let label = [device, language, direction, appearance, screen.contentSizeCategory, variant[.contrast]]
             .compactMap { $0 }.joined(separator: " · ")
         let incomplete = report.incomplete || !notes.isEmpty
         violations += report.violations
@@ -325,13 +339,21 @@ private struct MatrixSummary {
         lines.append("\(label) · \(width)×\(height) \(unit) · \(report.summary)")
         lines += notes
         lines += report.findings.prefix(8).map(\.text)
-        rows.append(["app": .string(app.id), "device": .string(device), "label": .string(label),
+        var row: [String: JSONValue] = ["app": .string(app.id), "device": .string(device), "label": .string(label),
                      "language": .string(language), "direction": .string(direction), "unit": .string(unit),
                      "appearance": .string(screen.appearance), "size": .string(screen.contentSizeCategory),
                      "requested": .object(Dictionary(uniqueKeysWithValues: variant.map { ($0.key.rawValue, .string($0.value)) })),
                      "width": .double(screen.screenSize.width), "height": .double(screen.screenSize.height),
                      "notes": .array(notes.map(JSONValue.string)), "partial": .bool(incomplete),
-                     "audit": try .parse(JSONEncoder().encode(report))])
+                     "audit": try .parse(JSONEncoder().encode(report))]
+        if let observedAudit {
+            row["observedAudit"] = try .parse(JSONEncoder().encode(observedAudit))
+            lines.append("Observed \(screen.appearance) · \(observedAudit.summary)")
+        }
+        if let refresh = state?.lastRefresh {
+            row["localization"] = try .parse(JSONEncoder().encode(refresh))
+        }
+        rows.append(.object(row))
     }
 
     mutating func addImage(_ png: Data) {

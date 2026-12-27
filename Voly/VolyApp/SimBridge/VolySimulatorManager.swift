@@ -83,7 +83,11 @@ final class VolySimulatorManager {
     private var timer: Timer?
     private var refreshInFlight = false
 
-    init() {
+    private let confirmAgent: @MainActor (SimctlLauncher.LaunchResult, Bool) async throws -> Bool
+    @ObservationIgnored private(set) var restartingPIDs: Set<Int32> = []
+
+    init(confirmAgent: @escaping @MainActor (SimctlLauncher.LaunchResult, Bool) async throws -> Bool) {
+        self.confirmAgent = confirmAgent
         let defaults = UserDefaults.standard
         preference = IntegrationPreference(defaults: defaults)
         if let data = defaults.data(forKey: Self.policyKey),
@@ -310,7 +314,8 @@ final class VolySimulatorManager {
     }
 
     private func stageRuntime() throws -> StagedRuntime {
-        if let stagedRuntime { return stagedRuntime }
+        if let stagedRuntime, FileManager.default.isReadableFile(atPath: stagedRuntime.agentPath),
+           FileManager.default.isReadableFile(atPath: stagedRuntime.bridgePath) { return stagedRuntime }
         let runtime = try stager.stage(
             bundledAgent: Self.bundledURL(VolyRuntimeStager.agentFileName),
             bundledBridge: Self.bundledURL(VolyRuntimeStager.bridgeFileName)
@@ -382,14 +387,22 @@ final class VolySimulatorManager {
 
     /// Terminate and relaunch one app with the agent. Only ever called from
     /// a user action that says so — this ends that app's debug session.
-    func relaunch(bundleIdentifier: String, on udid: String, arguments: [String] = []) async throws {
+    func relaunch(bundleIdentifier: String, on udid: String, arguments: [String] = [],
+                  replacing previousPID: Int32? = nil, capture: Bool = false) async throws {
+        if let previousPID, !restartingPIDs.insert(previousPID).inserted {
+            throw SimctlLauncher.LauncherError.disabled("A restart of this app is already in progress.")
+        }
+        defer { if let previousPID { restartingPIDs.remove(previousPID) } }
         let runtime = try stageRuntime()
         log.notice("user-requested relaunch of \(bundleIdentifier, privacy: .public) on \(udid, privacy: .public)")
-        _ = try await launcher.launch(
+        let launch = try await launcher.launch(
             deviceUDID: udid,
             bundleIdentifier: bundleIdentifier,
             dylibPath: URL(fileURLWithPath: runtime.agentPath),
-            arguments: arguments
+            arguments: arguments, policy: policy, capture: capture
         )
+        try await launch.confirm(replacing: previousPID) { [confirmAgent] in
+            try await confirmAgent(launch, capture)
+        }
     }
 }

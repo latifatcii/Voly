@@ -29,7 +29,8 @@ struct LabDevice: Sendable {
     }
 
     var android: Bool { platform == .android }
-    var lockKey: String { "device:\(platform.rawValue):\(id.lowercased())" }
+    var lockKey: String { Self.lockKey(platform, id) }
+    static func lockKey(_ platform: MCPPlatform, _ id: String) -> String { "device:\(platform.rawValue):\(id.lowercased())" }
 
     static func execute(_ platform: MCPPlatform, _ args: [String], _ timeout: TimeInterval) async throws -> String {
         let executable: URL

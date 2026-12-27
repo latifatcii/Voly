@@ -5,6 +5,16 @@ from urllib.parse import urlsplit
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if urlsplit(self.path).path != "/orders":
+            self.send_error(404)
+            return
+        self.rfile.read(min(16384, int(self.headers.get("Content-Length", "0"))))
+        print("POST /orders", flush=True)
+        self.send_response(201)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         path = urlsplit(self.path).path
         if path not in {"/early", "/launch", "/temporary", "/async", "/ready", "/orders"}:

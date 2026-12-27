@@ -107,6 +107,18 @@ final class VolyRuntimeStagerTests: XCTestCase {
         XCTAssertEqual(String(decoding: try XCTUnwrap(mapped.readToEnd()), as: UTF8.self), "agent-v1")
     }
 
+    func test_stage_repairs_a_missing_or_damaged_runtime() throws {
+        let stager = VolyRuntimeStager(supportDirectory: root.appendingPathComponent("support"))
+        let (agent, bridge) = try writeBundled(agent: "agent", bridge: "bridge")
+        let first = try stager.stage(bundledAgent: agent, bundledBridge: bridge)
+        try FileManager.default.removeItem(atPath: first.agentPath)
+        XCTAssertEqual(try stager.stage(bundledAgent: agent, bundledBridge: bridge), first)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: first.agentPath)), Data("agent".utf8))
+        try Data().write(to: URL(fileURLWithPath: first.bridgePath))
+        XCTAssertEqual(try stager.stage(bundledAgent: agent, bundledBridge: bridge), first)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: first.bridgePath)), Data("bridge".utf8))
+    }
+
     func test_stage_reports_a_missing_bundled_dylib() throws {
         let stager = VolyRuntimeStager(supportDirectory: root.appendingPathComponent("support"))
         let missing = bundled.appendingPathComponent("VolyAgent.dylib")

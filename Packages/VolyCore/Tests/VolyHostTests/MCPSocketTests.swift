@@ -107,6 +107,26 @@ final class MCPSocketTests: XCTestCase {
         XCTAssertEqual(result, .text("get_screen from the app, root=12"))
     }
 
+    func test_relay_tracks_host_tool_changes_and_preserves_offline_catalog() async throws {
+        struct UpdatedHost: MCPToolProviding {
+            let tools = [MCPTool(name: "new_tool", title: "New", description: "Provided by the new app", inputSchema: ["type":"object"])]
+            func call(_ name: String, arguments: JSONValue) async -> MCPToolResult? {
+                name == "new_tool" ? .text("Live result") : nil
+            }
+        }
+        let relay = RelayToolProvider(socketPath: path, launchVoly: nil)
+        let offline = await relay.listedTools()
+        XCTAssertEqual(offline.count, MCPToolbox.definitions.count)
+        let app = MCPServer(name: "voly", title: "Voly", version: "next", instructions: "", provider: UpdatedHost())
+        let listener = MCPSocketListener(path: path) { await app.handle(line: $0) }
+        try listener.start()
+        defer { listener.stop() }
+        let live = await relay.listedTools()
+        XCTAssertEqual(live, UpdatedHost().tools.map(\.json))
+        let result = await relay.call("new_tool", arguments: [:])
+        XCTAssertEqual(result, .text("Live result"))
+    }
+
     func test_the_helper_speaks_mcp_even_when_voly_is_not_there() async throws {
         let server = MCPStdioRelay.server(socketPath: path, version: "1.2", launchVoly: nil)
         let listReply = await server.handle(line: Data(#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.utf8))

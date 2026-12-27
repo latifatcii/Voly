@@ -54,7 +54,7 @@ public struct MCPToolbox: MCPToolProviding {
                 icon → AI Agents → Allow Agents to Inspect Apps.
                 """)
         case .readOnly where tool.changesApp:
-            if !["relaunch_app", "apply_source_change", "capture_launch", "device_control", "run_scenario", "mock_set", "mock_clear", "throttle"].contains(name), let allowed = await inspector.temporaryWriteTarget,
+            if !["relaunch_app", "apply_source_change", "capture_launch", "curl_capture", "device_control", "run_scenario", "mock_set", "mock_clear", "throttle"].contains(name), let allowed = await inspector.temporaryWriteTarget,
                let target = try? await targetApp(Arguments(arguments)), target.id == allowed,
                var fields = arguments.objectValue {
                 fields["app"] = .string(allowed)
@@ -121,7 +121,7 @@ public struct MCPToolbox: MCPToolProviding {
                 if !simulator.appsWithoutAgent.isEmpty {
                     lines.append("    running but not inspectable (started before Voly): "
                         + simulator.appsWithoutAgent.joined(separator: ", ")
-                        + " — relaunch_app makes them inspectable")
+                        + " — relaunch_app makes them inspectable. For startup traffic, use capture_launch with bundle_id and simulator UDID.")
                 }
             }
         }
@@ -715,7 +715,7 @@ public struct MCPToolbox: MCPToolProviding {
 
     func diagnosticPermissions() async -> JSONValue {
         [
-            "network": .bool(await inspector.allowsNetworkRead), "simulation": .bool(await inspector.allowsNetworkChanges),
+            "network": .bool(await inspector.allowsNetworkRead), "curl": .bool(await inspector.allowsRequestExport), "simulation": .bool(await inspector.allowsNetworkChanges),
             "device": .bool(await inspector.allowsDeviceControls), "performance": .bool(await inspector.allowsPerformance),
             "console": .bool(await inspector.allowsConsole), "reports": .bool(await inspector.allowsReports)
         ]

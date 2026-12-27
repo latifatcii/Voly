@@ -101,8 +101,29 @@ struct RelayToolProvider: MCPToolProviding {
 
     var tools: [MCPTool] { MCPToolbox.definitions }
 
+    // A long-running stdio client can survive an app upgrade. Ask the active
+    // app for its schemas on every list request, without launching it. Preserve
+    // the local definitions when no host is listening.
+    func listedTools() async -> [JSONValue] {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let list = Data(#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.utf8)
+                if let data = try? MCPSocketClient.roundTrip(list, path: socketPath, timeout: 2),
+                   let response = try? JSONValue.parse(data),
+                   let current = response["result"]?["tools"]?.arrayValue,
+                   current.allSatisfy({ $0["name"]?.stringValue != nil && $0["inputSchema"]?.objectValue != nil }) {
+                    continuation.resume(returning: current)
+                } else {
+                    continuation.resume(returning: tools.map(\.json))
+                }
+            }
+        }
+    }
+
     func call(_ name: String, arguments: JSONValue) async -> MCPToolResult? {
-        guard tools.contains(where: { $0.name == name }) else { return nil }
+        if !tools.contains(where: { $0.name == name }) {
+            guard await listedTools().contains(where: { $0["name"]?.stringValue == name }) else { return nil }
+        }
         let request: JSONValue = [
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": ["name": .string(name), "arguments": arguments],

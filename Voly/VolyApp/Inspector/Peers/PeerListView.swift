@@ -12,6 +12,7 @@ struct PeerListView: View {
 
     private struct RelaunchCandidate: Identifiable {
         let udid: String
+        let previousPID: Int32
         let simulatorName: String
         let bundleIdentifier: String
         var id: String { "\(udid):\(bundleIdentifier)" }
@@ -68,18 +69,22 @@ struct PeerListView: View {
             isPresented: Binding(get: { relaunchCandidate != nil }, set: { if !$0 { relaunchCandidate = nil } }),
             presenting: relaunchCandidate
         ) { candidate in
-            Button("Relaunch") {
-                Task {
-                    do {
-                        try await simulators.relaunch(bundleIdentifier: candidate.bundleIdentifier, on: candidate.udid)
-                    } catch {
-                        session.lastError = error.localizedDescription
-                    }
-                }
-            }
+            Button("Capture launch") { relaunch(candidate, capture: true) }
+            Button("Relaunch") { relaunch(candidate, capture: false) }
             Button("Cancel", role: .cancel) {}
         } message: { candidate in
             Text("The app on \(candidate.simulatorName) is terminated and launched again with the Voly agent. Its current state is lost and an attached Xcode debug session ends.")
+        }
+    }
+
+    private func relaunch(_ candidate: RelaunchCandidate, capture: Bool) {
+        Task {
+            do {
+                try await simulators.relaunch(bundleIdentifier: candidate.bundleIdentifier, on: candidate.udid,
+                                              replacing: candidate.previousPID, capture: capture)
+            } catch {
+                session.lastError = error.localizedDescription
+            }
         }
     }
 
@@ -235,6 +240,7 @@ struct PeerListView: View {
             Button("Relaunch…") {
                 relaunchCandidate = RelaunchCandidate(
                     udid: simulator.id,
+                    previousPID: app.pid,
                     simulatorName: simulator.device.name,
                     bundleIdentifier: app.bundleIdentifier
                 )

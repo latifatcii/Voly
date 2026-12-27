@@ -25,7 +25,7 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
 
 1. Download `Voly-<version>.dmg` from [Releases](https://github.com/latifatcii/Voly/releases).
 2. Open it and drag **Voly** into **Applications**.
-3. Open Voly. The 2.1.0 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
+3. Open Voly. The 2.1.1 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
 
 Requirements: macOS 14 or later, and Xcode with at least one iOS Simulator runtime. Runtime integration is verified on Xcode 26.2 with the iOS 18.3 and 26.2 simulator runtimes and on Xcode 27.2 with the iOS 27.2 runtime; on a runtime it can't work with, Voly says so instead of guessing. Simulators are shown by Simulator.app through Xcode 26 and by Device Hub from Xcode 27; Voly works next to either.
 
@@ -76,7 +76,7 @@ Open **Simulators → Try a sample** to work through a truncated title and an un
 1. Open **View Tree → Scan issues** on a live screen. Search visible text or select a finding. Review automatic warnings and ignore intentional exceptions by identifier.
 2. Inspect **Properties → Diagnose tap** for hit-test candidates. UIKit probes the center and four corners without sending an action. SwiftUI uses its host. Android estimates likely blockers from geometry and properties. Gesture completion still needs manual verification.
 3. Edit a property or a constraint. **Live edits** in Layout and Properties lets you review measured changes and undo or redo supported edits while the process is alive. Voly verifies the current value before replay and excludes text input from history.
-4. Choose **Review** to copy a fix summary or review a source diff. Voly can replace some unambiguous Swift property and named constraint literals and Android XML dimensions. Every write needs an explicit local confirmation. Save pending editor changes first. Live undo applies to the running app only.
+4. Choose **Review** to copy a fix summary or review a source diff. Voly can replace some unambiguous Swift property and named constraint literals and Android XML dimensions. When several files match the identifier and current value, choose a file in Voly and review the exact diff. Computed values and duplicate assignments still need a manual edit. Every write needs an explicit local confirmation. Save pending editor changes first. Live undo applies to the running app only.
 5. Use **Checks → Save check for selection** on a uniquely named view. Rebuild and verify the check, export it to your project and run it in CI. See [checks, tokens, JSON and JUnit](AUDITS.md) for examples and failure semantics.
 
 ### Inspection Lab
@@ -189,18 +189,20 @@ UINavigationTransitionView #9 › UIViewControllerWrapperView #10 › UIView #11
 | `diagnostics_status` | Check scopes and see recent tool names and timestamps |
 | `run_ui_matrix`, `device_control` | Check up to 24 conditions and manage supported simulator settings |
 | `capture_launch`, `trace_read`, `wait_for_request`, `trace_pause`, `trace_clear` | Inspect app HTTP activity and control capture |
+| `curl_capture`, `export_curl` | [Copy a request as cURL](DIAGNOSTICS.md#copy-a-request-as-curl) with short-lived, host-specific capture |
 | `mock_set`, `mock_clear`, `throttle`, `run_scenario` | Simulate a response, latency or offline behavior and verify the UI |
 | `response_contract`, `performance_sample`, `app_console` | Check a JSON structure, inspect the process and filter its recent logs |
 | `design_diff`, `create_issue_report` | Compare reference pixels and generate masked HTML |
 | `saved_links`, `save_link` | Manage session favorites for the selected app |
 
-All 51 tools are listed through MCP. Reports retain readable text and expose structured results in `structuredContent`. For ambiguous app names, bundle IDs and process IDs, pass the exact `handle` from `list_apps` as `app`. Use `set_user_default` with an explicit `null` to delete a key. Omitting the value is an error.
+All 53 tools are listed through MCP. Reports retain readable text and expose structured results in `structuredContent`. For ambiguous app names, bundle IDs and process IDs, pass the exact `handle` from `list_apps` as `app`. Use `set_user_default` with an explicit `null` to delete a key. Omitting the value is an error.
 
 
 - **Local only.** The agent starts `Voly --mcp`, which talks to the running Voly over a socket in `~/Library/Developer/Voly/` that only your user can open. Nothing listens on the network.
 - **Access controls.** Fresh installations start in read-only mode. Under **AI Agents** you can disable inspection, enable edits for just the current process, or allow edits globally. Relaunch, multi-device writes and source approval requests require global edit permission. Preference values have their own switch and start hidden. Previously saved edit preferences are respected.
 - **Direct CLI clients.** `mcp-direct` connects to the agents independently with write access. Use isolated devices. The app’s permission switches only govern its own socket. Direct clients cannot approve source patches.
 - **Voly starts when it is needed.** Having the server configured doesn't launch anything; the first tool call starts Voly if it isn't running. Apps launched after that are inspectable.
+- **Missing tools after an update?** In **Diagnostics Studio → Agents**, choose **Check tool list**. Point TYCode or your other client at the executable shown under **JSON**, with the argument `--mcp`, then reconnect that server. The relay refreshes schemas from the running app whenever the client lists tools. With Voly closed it uses the built-in definitions.
 - **After updating Voly, relaunch apps that were already running.** A running app keeps the agent it was launched with. `list_apps` marks such apps, and they need one more launch (Run from Xcode is enough) before their screen can be read.
 - **User data.** Voly withholds secure text fields from text reports. Ordinary on-screen text, screenshots, optional translation previews, source paths and explicit preference values can contain sensitive information.
 - **SwiftUI** content is reported through its accessibility elements: text, role and frame, but not font or color. To read it, Voly switches on application accessibility in that simulator the first time an agent asks — the same switch Xcode's Accessibility Inspector uses.
@@ -347,7 +349,7 @@ scripts/package-release.sh
 
 # Distribution build using a local Developer ID Application identity
 # Optionally export VOLY_NOTARY_PROFILE with a stored notarytool profile
-VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.1.0
+VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.1.1
 ```
 
 ```

@@ -98,6 +98,7 @@ public protocol MCPInspecting: Sendable {
     var allowsConsole: Bool { get async }
     var allowsNetworkChanges: Bool { get async }
     var allowsNetworkRead: Bool { get async }
+    var allowsRequestExport: Bool { get async }
     var allowsDeviceControls: Bool { get async }
     var temporaryWriteTarget: String? { get async }
     var showsPreferenceValues: Bool { get async }
@@ -121,6 +122,9 @@ public protocol MCPInspecting: Sendable {
     func diagnosticHistory() async -> [JSONValue]
     func launch(_ app: MCPApp, arguments: [String]) async throws
     func captureLaunch(_ app: MCPApp) async throws
+    func captureLaunch(bundleIdentifier: String, simulatorUDID: String) async throws
+    /// A file choice is local to Voly. It never substitutes for diff approval.
+    func chooseSourcePatch(_ choices: [LiveSourcePatch]) async throws -> Int
     /// Only a front end that can show the user the exact proposed change may approve it.
     func confirmSourcePatch(_ patch: LiveSourcePatch) async throws
     /// PNG of the whole display an app is shown on, for the platforms Voly
@@ -134,6 +138,9 @@ public extension MCPInspecting {
     func launch(_ app: MCPApp, arguments: [String]) async throws {
         throw InspectorError.unavailable("Launch arguments require Voly.")
     }
+    func captureLaunch(bundleIdentifier: String, simulatorUDID: String) async throws {
+        throw InspectorError.unavailable("Launch capture requires the Voly app.")
+    }
     func captureLaunch(_ app: MCPApp) async throws {
         throw InspectorError.unavailable("Launch capture requires the Voly app.")
     }
@@ -142,7 +149,11 @@ public extension MCPInspecting {
     var allowsConsole: Bool { get async { false } }
     var allowsNetworkChanges: Bool { get async { false } }
     var allowsNetworkRead: Bool { get async { false } }
+    var allowsRequestExport: Bool { get async { false } }
     var allowsDeviceControls: Bool { get async { false } }
+    func chooseSourcePatch(_ choices: [LiveSourcePatch]) async throws -> Int {
+        throw InspectorError.unavailable("Choose a source file in Voly.app before reviewing the change.")
+    }
     func confirmSourcePatch(_ patch: LiveSourcePatch) async throws {
         throw InspectorError.unavailable("Open Voly.app to review and approve this source change.")
     }

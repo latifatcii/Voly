@@ -27,7 +27,8 @@ extension MCPToolbox {
                 ("speed", number("Route speed in m/s, 0.5–100. Default 20.")),
                 ("payload", ["type":"object", "description":"APNs JSON with aps, at most 4096 bytes."]),
                 ("arguments", ["type":"array", "items":string("iOS argument or Android key=value string extra."), "maxItems":32]),
-                ("seconds", integer("Unmasked screen recording duration in seconds, 1–60."))
+                ("seconds", integer("Unmasked screen recording duration in seconds, 1–60.")),
+                ("display", string("Recording display. Defaults to primary. iOS accepts a screen name, ID or UUID (primary-1 for the second iPhone Duo screen). Android accepts a decimal physical display ID as a string."))
             ], required: ["action"]), changesApp: true)
     }()
 
@@ -112,15 +113,18 @@ extension MCPToolbox {
             guard let seconds = input.int("seconds"), (1...60).contains(seconds) else {
                 throw ToolError("Choose a recording length from 1 to 60 seconds.")
             }
-            let url = try await device.record(seconds: seconds) {
+            guard let display = (input.raw["display"] ?? .string("primary")).stringValue else {
+                throw ToolError("Send the recording display name or ID as a string.")
+            }
+            let url = try await device.record(seconds: seconds, display: display) {
                 try await requireDevicePermission()
                 guard await inspector.apps().contains(where: { $0.id == app.id && $0.simulatorUDID == device.id }) else {
                     throw ToolError("Recording discarded because the target process disconnected.")
                 }
             }
             response = ["action": .string(action), "app": .string(app.id), "device": .string(device.id),
-                        "path": .string(url.path), "seconds": .int(Int64(seconds))]
-            detail = "Saved an unmasked recording in \(url.path)"
+                        "path": .string(url.path), "seconds": .int(Int64(seconds)), "display": .string(display)]
+            detail = "Saved an unmasked recording of display \(display) in \(url.path)"
         default:
             throw ToolError("Unknown device action. See device_control for available actions.")
         }

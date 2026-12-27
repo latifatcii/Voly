@@ -285,7 +285,7 @@ struct StudioPanel: View {
             HStack {
                 VolyChip(text: service.isEnabled ? "Enabled" : "Access off", color: service.isEnabled ? VolyTheme.ok : VolyTheme.warning)
                 Spacer()
-                Button("Test local connection") { ping() }
+                Button("Check tool list") { checkToolList() }.disabled(busy)
             }
             if let error = service.listenError { Text(error).foregroundStyle(VolyTheme.danger) }
             VStack(alignment: .leading, spacing: 8) {
@@ -309,16 +309,20 @@ struct StudioPanel: View {
         }
     }
 
-    private func ping() {
+    private func checkToolList() {
         busy = true
         Task {
             defer { busy = false }
             do {
                 let response = try await Task.detached {
-                    try MCPSocketClient.roundTrip(Data(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.utf8), path: MCPEndpoint.socketPath, timeout: 3)
+                    try MCPSocketClient.roundTrip(Data(#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.utf8), path: MCPEndpoint.socketPath, timeout: 3)
                 }.value
                 let reply = try JSONValue.parse(response)
-                message = reply["result"] != nil ? "The local MCP server replied." : "No ping result."
+                guard let tools = reply["result"]?["tools"]?.arrayValue else {
+                    message = "The MCP server did not return a tool list."
+                    return
+                }
+                message = "Voly \(MCPRelay.appVersion) offers \(tools.count) tools. If your client shows fewer, check the executable below and reconnect the server."
             } catch { message = diagnosticMessage(error) }
         }
     }

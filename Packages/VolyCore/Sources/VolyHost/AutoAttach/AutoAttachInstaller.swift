@@ -55,17 +55,21 @@ public struct AutoAttachInstaller: Sendable {
     /// something was removed.
     @discardableResult
     public func removeLegacyInstall() async throws -> Bool {
-        switch try await currentState() {
-        case .enabled:
-            try await uninstall()
-            return true
-        case .foreign(let value) where value.hasSuffix("/VolyAgent.dylib"):
-            // A previous Voly.app location or build.
-            try await uninstall()
-            return true
-        case .foreign, .disabled:
-            return false
+        let initial = try await currentState()
+        let path: String
+        switch initial {
+        case .enabled(let value): path = value
+        case .foreign(let value) where value.hasSuffix("/Voly.app/Contents/Resources/VolyAgent.dylib"):
+            path = value
+        case .foreign, .disabled: return false
         }
+        // An older Voly installed one absolute path, never a list. Do not
+        // rewrite a shared list, even if our own path is its last entry.
+        guard path.hasPrefix("/"), !path.contains(":"), !path.contains(where: \.isNewline) else { return false }
+        // launchctl has no conditional unset. Leave a changed value alone.
+        guard try await currentState() == initial else { return false }
+        try await uninstall()
+        return true
     }
 
     public func uninstall() async throws {

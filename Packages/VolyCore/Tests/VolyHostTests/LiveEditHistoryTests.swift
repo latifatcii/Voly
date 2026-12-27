@@ -11,6 +11,8 @@ private actor EditingInspector: MCPInspecting {
     var width = 320.0
     var priority: Float = 750
     var approvals = 0
+    var choices = 0
+    var choice: Int?
     var writes = 0
     var approved = false
     let app = MCPApp(id: "shop", name: "Shop", bundleIdentifier: nil, pid: 1, simulatorUDID: nil,
@@ -24,6 +26,12 @@ private actor EditingInspector: MCPInspecting {
     func noteToolCall(_ name: String) {}
     func relaunch(bundleIdentifier: String, simulatorUDID: String) {}
     func allow(_ access: MCPAccess, approve: Bool = false) { self.access = access; approved = approve }
+    func selectFile(_ index: Int?) { choice = index }
+    func chooseSourcePatch(_ options: [LiveSourcePatch]) throws -> Int {
+        choices += 1
+        guard let choice else { throw InspectorError.unavailable("Cancelled") }
+        return choice
+    }
     func appChangedAlpha() { alpha = .double(0.001) }
     func confirmSourcePatch(_ patch: LiveSourcePatch) throws {
         approvals += 1
@@ -233,5 +241,102 @@ final class LiveEditHistoryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(LiveSourcePatch.prepare(viaProperty, in: lookup)?.preview, patch.preview)
         try patch.apply()
         XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("340dp"))
+    }
+
+    private func alphaEdit() -> LiveEdit {
+        LiveEdit(id: UUID(), view: 1, identifier: "cart.card", name: "alpha", origin: "Inspector",
+                 beforeFrame: nil, afterFrame: nil, oldValue: .double(1), newValue: .double(0.5),
+                 target: .property(.view, "alpha"), timestamp: .now)
+    }
+
+    func testStableIdentifierResolvesAmbiguousFilenameAndDecimalSpelling() throws {
+        let source = "self.card.accessibilityIdentifier = \"cart.card\"\nself.card.alpha = 1.00\n"
+        let (url, first) = try fixture(source)
+        let (_, second) = try fixture(source.replacingOccurrences(of: "cart.card", with: "cart.other"))
+        let lookup = SourceLookup(locations: second.locations + first.locations, note: nil)
+        XCTAssertTrue(lookup.isAmbiguous)
+        let patch = try XCTUnwrap(LiveSourcePatch.prepare(alphaEdit(), in: lookup))
+        XCTAssertEqual(patch.url, url)
+        XCTAssertEqual(patch.newLine, "self.card.alpha = 0.5")
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), source)
+        try source.replacingOccurrences(of: "1.00", with: "1.001").write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertNil(LiveSourcePatch.prepare(alphaEdit(), in: lookup))
+        try (source + "self.card.alpha = computed()\n").write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertNil(LiveSourcePatch.prepare(alphaEdit(), in: lookup))
+    }
+
+    func testIdentifierFallbackStaysInsideLocalProjectAndSkipsSymlinksAndBuildProducts() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = "card.accessibilityIdentifier = \"cart.card\"\ncard.alpha = 1\n"
+        let (outside, _) = try fixture(source)
+        let owner = root.appendingPathComponent("Owner.swift")
+        try "class Owner {}".write(to: owner, atomically: true, encoding: .utf8)
+        let location = SourceLocation(className: "Owner", moduleName: "App", role: .viewController,
+                                      path: owner.path, line: 1, lineOrigin: .declaration, method: .debugInfo)
+        let lookup = SourceLookup(locations: [location], note: nil)
+        let card = root.appendingPathComponent("Features/Card.swift")
+        for file in [card, root.appendingPathComponent("Pods/Card.swift"), root.appendingPathComponent("build/Card.swift")] {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try source.write(to: file, atomically: true, encoding: .utf8)
+        }
+        try fm.createSymbolicLink(at: root.appendingPathComponent("Linked.swift"), withDestinationURL: outside)
+        XCTAssertNil(LiveSourcePatch.prepare(alphaEdit(), in: lookup), "No project marker")
+        try "// module".write(to: root.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        let review = LiveSourcePatch.review(alphaEdit(), in: lookup)
+        XCTAssertEqual(review.lookup.locations.first?.method, .project)
+        XCTAssertEqual(review.unique?.url, card)
+        try fm.removeItem(at: card)
+        XCTAssertNil(LiveSourcePatch.prepare(alphaEdit(), in: lookup))
+        XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), source)
+    }
+
+    func testMatchingFilesRequireLocalChoiceAndExactDiffApproval() async throws {
+        let source = "card.widthAnchor.constraint(equalToConstant: 320).with(identifier: \"card_width\"),\n"
+        let (a, first) = try fixture(source)
+        let (b, second) = try fixture(source)
+        let lookup = SourceLookup(locations: first.locations + second.locations, note: nil)
+        _ = try await call("set_constraint", ["view": 1, "constraint": 9, "constant": 300])
+        let review = try await call("prepare_source_change", lookup: lookup)
+        XCTAssertEqual(review.structuredContent?["requiresFileSelection"], true)
+        XCTAssertEqual(review.structuredContent?["canRequestApproval"], true)
+        let id = try XCTUnwrap(review.structuredContent?["edit"]?["edit_id"])
+        let args: JSONValue = ["edit_id": id]
+        let supplied = try await call("apply_source_change", ["edit_id": id, "file": .string(a.path)], lookup: lookup)
+        XCTAssertTrue(supplied.isError)
+        let prompts = await inspector.choices
+        XCTAssertEqual(prompts, 0)
+        let cancelled = try await call("apply_source_change", args, lookup: lookup)
+        XCTAssertTrue(cancelled.isError)
+        await inspector.selectFile(8)
+        let invalid = try await call("apply_source_change", args, lookup: lookup)
+        XCTAssertTrue(invalid.isError)
+        let before = await inspector.approvals
+        XCTAssertEqual(before, 0)
+        await inspector.selectFile(1)
+        let declined = try await call("apply_source_change", args, lookup: lookup)
+        XCTAssertTrue(declined.isError)
+        XCTAssertEqual(try String(contentsOf: b, encoding: .utf8), source)
+        await inspector.allow(.full, approve: true)
+        let applied = try await call("apply_source_change", args, lookup: lookup)
+        XCTAssertFalse(applied.isError, applied.text)
+        XCTAssertEqual(try String(contentsOf: a, encoding: .utf8), source)
+        XCTAssertEqual(try String(contentsOf: b, encoding: .utf8), source.replacingOccurrences(of: "320", with: "300"))
+        let approvals = await inspector.approvals
+        XCTAssertEqual(approvals, 2)
+    }
+
+    func testSourceReviewReportsMissingCheckoutAndUnusableIdentifiers() async throws {
+        try await setAlpha(0.5)
+        let missing = try await call("prepare_source_change", lookup: SourceLookup(locations: [], note: "No DWARF."))
+        XCTAssertEqual(missing.structuredContent?["canRequestApproval"], false)
+        XCTAssertTrue(missing.text.contains("No DWARF."))
+        XCTAssertTrue(missing.text.contains("Spotlight"))
+        let (_, lookup) = try fixture("class Cart {}")
+        let identifier = try await call("prepare_source_change", lookup: lookup)
+        XCTAssertTrue(identifier.text.contains("no stable identifier"))
+        XCTAssertEqual(identifier.structuredContent?["canRequestApproval"], false)
     }
 }

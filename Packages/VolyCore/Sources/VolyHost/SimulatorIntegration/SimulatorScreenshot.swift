@@ -4,6 +4,16 @@ import ImageIO
 import UniformTypeIdentifiers
 import VolyModels
 
+/// Duo has two integrated displays. Select a screen explicitly and use the
+/// older "internal" spelling only if simctl rejects the primary selector.
+enum SimulatorDisplay {
+    static func needsLegacyPrimary(_ stderr: String) -> Bool {
+        let message = stderr.lowercased()
+        return message.contains("invalid display") || message.contains("unsupported display")
+            || (message.contains("display") && message.contains("internal") && message.contains("external"))
+    }
+}
+
 /// Full-display capture through `simctl io screenshot` — the supported
 /// path, independent of any agent, at the display's native pixel size.
 public struct SimulatorScreenshot: Sendable {
@@ -37,11 +47,19 @@ public struct SimulatorScreenshot: Sendable {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("voly-screenshot-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: file) }
-        let result = try await shell.run(
-            executable: Self.xcrun,
-            arguments: ["simctl", "io", deviceUDID, "screenshot", "--type=png", file.path],
-            environment: nil
-        )
+        func capture(_ display: String) async throws -> ShellResult {
+            try await shell.run(
+                executable: Self.xcrun,
+                arguments: ["simctl", "io", deviceUDID, "screenshot", "--type=png", "--display=\(display)", file.path],
+                environment: nil
+            )
+        }
+        var result = try await capture("primary")
+        if result.exitCode != 0, SimulatorDisplay.needsLegacyPrimary(String(decoding: result.stderr, as: UTF8.self)) {
+            try Task.checkCancellation()
+            try? FileManager.default.removeItem(at: file)
+            result = try await capture("internal")
+        }
         guard result.exitCode == 0 else {
             throw ScreenshotError.simctlFailed(
                 code: result.exitCode,
