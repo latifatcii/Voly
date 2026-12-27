@@ -717,11 +717,17 @@ final class InspectorSession {
         let language = localization.activeOverride.map { code in
             localization.available.first { $0.code == code }?.displayName ?? code
         } ?? "System language"
-        guard let refresh = localization.lastRefresh else { return language }
-        var parts = ["\(language): \(refresh.updated) updated"]
+        let actual = localization.isLayoutRightToLeft ? "RTL" : "LTR"
+        var parts = [language, actual]
+        if (localization.layoutDirectionMode == .rightToLeft && !localization.isLayoutRightToLeft)
+            || (localization.layoutDirectionMode == .leftToRight && localization.isLayoutRightToLeft) {
+            parts.append("Requested layout direction not applied")
+        }
+        guard let refresh = localization.lastRefresh else { return parts.joined(separator: " · ") }
+        parts.append("\(refresh.updated) updated")
         if refresh.unresolved > 0 { parts.append("\(refresh.unresolved) not refreshable in place") }
         if refresh.ambiguous > 0 { parts.append("\(refresh.ambiguous) ambiguous") }
-        return parts.joined(separator: ", ")
+        return parts.joined(separator: " · ")
     }
 
     func refreshNavigationState() async {

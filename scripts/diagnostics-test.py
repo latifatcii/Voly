@@ -114,11 +114,15 @@ def inspect(app):
         assert single["restored"] and "Inspection Lab" in single["html"]
         print("  variant report OK", flush=True)
     if os.getenv("VOLY_TEST_RECORDING") == "1":
-        displays = ["primary", "primary-1"] if app == IOS and os.getenv("VOLY_TEST_DUO") == "1" else ["primary"]
-        for display in displays:
-            options = {} if display == "primary" else {"display": display}
+        duo = os.getenv("VOLY_TEST_DUO") if app == IOS else None
+        expected = "primary-1" if duo in ("open", "1") else "primary"
+        displays = [(None, expected)]
+        if expected == "primary-1":
+            displays.append(("primary-1", "primary-1"))
+        for requested, display in displays:
+            options = {} if requested is None else {"display": requested}
             recording = call("device_control", app, action="record", seconds=2, **options)["structuredContent"]
-            assert recording["display"] == display
+            assert recording["display"] == display, recording["display"]
             path = Path(recording["path"])
             assert path.parent == Path.home() / "Movies" / "Voly" and path.name.startswith("Voly-")
             assert path.suffix in (".mp4", ".mov") and path.stat().st_size > 0
@@ -134,6 +138,17 @@ def inspect(app):
                 if app == IOS:
                     assert float(video["duration"]) >= 1.98
             path.unlink()
+        if duo == "closed":
+            try:
+                inactive = call("device_control", app, action="record", seconds=2, display="primary-1")
+            except RuntimeError as error:
+                assert "primary-1" in str(error) and "black frame" in str(error), error
+                print("  inactive inner display correctly rejected", flush=True)
+            else:
+                path = Path(inactive["structuredContent"]["path"])
+                if path.parent == Path.home() / "Movies" / "Voly" and path.name.startswith("Voly-"):
+                    path.unlink()
+                raise AssertionError("Expected an inactive inner display with the Duo folded")
     if os.getenv("VOLY_TEST_LAUNCH_ARGS") == "1":
         extras = ["volyTest=enabled"] if app == ANDROID else ["-VolyFixture", "enabled"]
         call("device_control", app, action="launch", arguments=extras)

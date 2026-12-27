@@ -28,7 +28,7 @@ extension MCPToolbox {
                 ("payload", ["type":"object", "description":"APNs JSON with aps, at most 4096 bytes."]),
                 ("arguments", ["type":"array", "items":string("iOS argument or Android key=value string extra."), "maxItems":32]),
                 ("seconds", integer("Unmasked screen recording duration in seconds, 1–60.")),
-                ("display", string("Recording display. Defaults to primary. iOS accepts a screen name, ID or UUID (primary-1 for the second iPhone Duo screen). Android accepts a decimal physical display ID as a string."))
+                ("display", string("iOS defaults to auto, matching the app to an integrated screen. Use primary for the outer iPhone Duo screen, primary-1 for the inner screen, or a screen name, ID or UUID. Android defaults to primary and accepts decimal physical display IDs as strings."))
             ], required: ["action"]), changesApp: true)
     }()
 
@@ -113,8 +113,21 @@ extension MCPToolbox {
             guard let seconds = input.int("seconds"), (1...60).contains(seconds) else {
                 throw ToolError("Choose a recording length from 1 to 60 seconds.")
             }
-            guard let display = (input.raw["display"] ?? .string("primary")).stringValue else {
+            guard let requested = (input.raw["display"] ?? .string(device.android ? "primary" : "auto")).stringValue else {
                 throw ToolError("Send the recording display name or ID as a string.")
+            }
+            var display = requested
+            if !device.android && requested == "auto" {
+                let listing = try await device.sim("io", ["enumerate"])
+                let panels = SimulatorPanel.integrated(in: listing)
+                if panels.count > 1 {
+                    try await requireDevicePermission()
+                    let screen = try await describeScreen(.init(maxDepth: 0, checkLayout: false, includeAccessibility: false), in: app)
+                    display = try SimulatorPanel.matching(panels, width: screen.screenSize.width * screen.scale,
+                                                         height: screen.screenSize.height * screen.scale)
+                } else {
+                    display = panels.first?.name ?? "primary"
+                }
             }
             let url = try await device.record(seconds: seconds, display: display) {
                 try await requireDevicePermission()

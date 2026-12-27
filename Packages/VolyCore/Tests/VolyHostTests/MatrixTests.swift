@@ -404,7 +404,7 @@ final class MatrixTests: XCTestCase {
     }
 
     /// A local H.264 clip, without requiring ffmpeg or a running simulator.
-    private func writeFrames(_ milliseconds: [Int64], to movie: URL) async throws {
+    private func writeFrames(_ milliseconds: [Int64], to movie: URL, brightness: UInt8? = nil) async throws {
         let writer = try AVAssetWriter(outputURL: movie, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 160, AVVideoHeightKey: 128
@@ -419,7 +419,8 @@ final class MatrixTests: XCTestCase {
             CVPixelBufferCreate(nil, 160, 128, kCVPixelFormatType_32BGRA, nil, &image)
             let frame = try XCTUnwrap(image)
             CVPixelBufferLockBaseAddress(frame, [])
-            memset(CVPixelBufferGetBaseAddress(frame), Int32(time % 255), CVPixelBufferGetDataSize(frame))
+            let value = brightness ?? UInt8(time % 255)
+            memset(CVPixelBufferGetBaseAddress(frame), Int32(value), CVPixelBufferGetDataSize(frame))
             CVPixelBufferUnlockBaseAddress(frame, [])
             while !input.isReadyForMoreMediaData, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(5))
@@ -466,7 +467,7 @@ final class MatrixTests: XCTestCase {
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? fm.removeItem(at: root) }
         let script = try simulatorRecorder(in: root)
-        try await writeFrames([0], to: script.appendingPathExtension("mov"))
+        try await writeFrames([0], to: script.appendingPathExtension("mov"), brightness: 12)
         let first = try await device.record(seconds: 1, movies: root, simulatorTool: script)
         let second = try await device.record(seconds: 1, display: "primary-1", movies: root, simulatorTool: script)
         try Data().write(to: script.appendingPathExtension("legacy"))
@@ -479,6 +480,67 @@ final class MatrixTests: XCTestCase {
             XCTAssertEqual(try fm.attributesOfItem(atPath: movie.path)[.posixPermissions] as? Int, 0o600)
             XCTAssertFalse(fm.fileExists(atPath: movie.path + ".log"))
         }
+    }
+
+    func testDuoRecordingMatchesAppPixelsToIntegratedPanelRegardlessOfRotation() throws {
+        let listing = """
+          Port:
+            Power state: On
+            Connected Screens:
+            (1) LCD:
+                Screen ID: 1
+                Device Name: primary
+                Screen Type: Integrated
+                Pixel Size: {1398, 2034}
+            (2) TVOut:
+                Screen ID: 2
+                Device Name: external-0
+                Screen Type: TVOut
+                Pixel Size: {2007, 2853}
+            (3) LCD-1:
+                Screen ID: 3
+                Device Name: primary-1
+                Screen Type: Integrated
+                Pixel Size: {2007, 2853}
+        """
+        let panels = SimulatorPanel.integrated(in: listing)
+        XCTAssertEqual(panels.map(\.name), ["primary", "primary-1"])
+        XCTAssertEqual(try SimulatorPanel.matching(panels, width: 1398, height: 2034), "primary")
+        XCTAssertEqual(try SimulatorPanel.matching(panels, width: 2853, height: 2007), "primary-1")
+        XCTAssertEqual(try SimulatorPanel.matching(panels, width: 2006, height: 2852), "primary-1")
+        XCTAssertThrowsError(try SimulatorPanel.matching(panels, width: 810, height: 2034))
+        XCTAssertThrowsError(try SimulatorPanel.matching(panels + panels, width: 1398, height: 2034))
+    }
+
+    func testDuoRejectsOnlySingleBlackSecondaryFrameWithoutSwitchingScreens() async throws {
+        let device = try LabDevice(app: MatrixInspector().app)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let script = try simulatorRecorder(in: root)
+        let black = script.appendingPathExtension("mov")
+        try await writeFrames([0], to: black, brightness: 0)
+        do {
+            _ = try await device.record(seconds: 1, display: "primary-1", movies: root, simulatorTool: script)
+            XCTFail("An inactive screen must not be reported as a successful recording.")
+        } catch let error as ToolError {
+            XCTAssertTrue(error.message.contains("primary-1"))
+            XCTAssertTrue(error.message.contains("black frame"))
+            XCTAssertTrue(error.message.contains("unfold"))
+            XCTAssertTrue(error.message.contains("Auto"))
+        }
+        // The fake recorder writes an argument log for every recording attempt.
+        let files = try fm.contentsOfDirectory(at: root.appendingPathComponent("Voly"), includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.map(\.pathExtension), ["args"])
+        let args = try String(contentsOf: XCTUnwrap(files.first), encoding: .utf8)
+        XCTAssertTrue(args.contains("--display=primary-1\n"))
+
+        // The primary display keeps its previous behavior. A black opening
+        // frame on the second display also says nothing about the rest.
+        try await LabDevice.preserveRecordingDuration(black, seconds: 1, display: "primary")
+        let moving = root.appendingPathComponent("moving.mov")
+        try await writeFrames([0, 128], to: moving)
+        try await LabDevice.preserveRecordingDuration(moving, seconds: 1, display: "primary-1")
     }
 
     func testSimulatorRecordingRejectsWrongScreenAndCleansUpAfterAccessExpires() async throws {

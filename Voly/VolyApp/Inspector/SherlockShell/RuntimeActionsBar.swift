@@ -6,9 +6,6 @@ import VolyProtocol
 /// UIKit navigation, language override, screenshots.
 struct RuntimeActionsBar: View {
     @Bindable var session: InspectorSession
-    /// Remembered across language switches so "Arabic strings, LTR layout"
-    /// stays a one-click test.
-    @State private var layoutDirection: LayoutDirectionMode = .followLanguage
 
     private var isConnected: Bool { session.state.connectionStatus == .connected }
     private var capabilities: AgentCapabilities? { session.state.agent?.capabilities }
@@ -46,17 +43,28 @@ struct RuntimeActionsBar: View {
     private var localizationMenu: some View {
         let localization = session.state.localization
         let active = localization?.activeOverride
+        let direction = localization?.layoutDirectionMode ?? .system
+        let hasOverride = active != nil || direction != .system
+        // Follow the first language selected from defaults. Keep an explicitly
+        // chosen direction when switching languages, even on the system language.
+        let languageDirection: LayoutDirectionMode = hasOverride ? direction : .followLanguage
+        let layoutDirection = Binding<LayoutDirectionMode>(
+            get: { session.state.localization?.layoutDirectionMode ?? .system },
+            set: { mode in
+                Task { await session.setLocalization(language: active, layoutDirection: mode) }
+            }
+        )
         return Menu {
             Button {
                 Task { await session.setLocalization(language: nil, layoutDirection: .system) }
             } label: {
-                menuLabel("System / Default", checked: active == nil)
+                menuLabel("System / Default", checked: !hasOverride)
             }
             if let localization, !localization.available.isEmpty {
                 Divider()
                 ForEach(localization.available) { language in
                     Button {
-                        Task { await session.setLocalization(language: language.code, layoutDirection: layoutDirection) }
+                        Task { await session.setLocalization(language: language.code, layoutDirection: languageDirection) }
                     } label: {
                         menuLabel(
                             "\(language.displayName) (\(language.code))\(language.isRightToLeft ? " — RTL" : "")",
@@ -66,11 +74,14 @@ struct RuntimeActionsBar: View {
                 }
             }
             Divider()
-            Picker("Layout Direction", selection: $layoutDirection) {
+            Picker("Layout Direction", selection: layoutDirection) {
                 Text("Follow Language").tag(LayoutDirectionMode.followLanguage)
                 Text("Left to Right").tag(LayoutDirectionMode.leftToRight)
                 Text("Right to Left").tag(LayoutDirectionMode.rightToLeft)
                 Text("App Default").tag(LayoutDirectionMode.system)
+            }
+            if let localization {
+                Text(localization.isLayoutRightToLeft ? "Current layout · Right to Left" : "Current layout · Left to Right")
             }
             Button("Refresh Supported UI") {
                 Task { await session.refreshLocalizedUI() }
@@ -78,11 +89,11 @@ struct RuntimeActionsBar: View {
             Button("Reset Localization") {
                 Task { await session.setLocalization(language: nil, layoutDirection: .system) }
             }
-            .disabled(active == nil)
+            .disabled(!hasOverride)
         } label: {
             Image(systemName: "globe")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(active == nil ? VolyTheme.dim : VolyTheme.selection)
+                .foregroundStyle(hasOverride ? VolyTheme.selection : VolyTheme.dim)
                 .frame(width: 26, height: 22)
         }
         .menuStyle(.button)
@@ -90,12 +101,7 @@ struct RuntimeActionsBar: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(!isConnected || capabilities?.localization == false)
-        .help(active.map { "Language override: \($0)" } ?? "Override the app's language")
-        .onChange(of: layoutDirection) { _, mode in
-            // Changing direction re-applies the current override with it.
-            guard let active else { return }
-            Task { await session.setLocalization(language: active, layoutDirection: mode) }
-        }
+        .help(active.map { "Language override · \($0)" } ?? "Change language and layout direction")
     }
 
     private func menuLabel(_ title: String, checked: Bool) -> some View {

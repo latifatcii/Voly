@@ -3,6 +3,43 @@ import Foundation
 
 private struct LegacyDisplayRequired: Error {}
 
+/// Simulator display names stay fixed when a Duo changes posture. Match the
+/// foreground scene to an integrated panel, ignoring external monitors and
+/// the power state of the framebuffer ports (both ports can report "On").
+struct SimulatorPanel {
+    let name: String
+    let pixels: [Double]
+
+    static func integrated(in listing: String) -> [Self] {
+        listing.components(separatedBy: "Screen ID:").dropFirst().compactMap { block in
+            let lines = block.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard lines.contains("Screen Type: Integrated") else { return nil }
+            func value(_ key: String) -> String {
+                guard let line = lines.first(where: { $0.hasPrefix(key) }) else { return "" }
+                return line.dropFirst(key.count).trimmingCharacters(in: .whitespaces)
+            }
+            let size = value("Pixel Size:").trimmingCharacters(in: CharacterSet(charactersIn: "{}"))
+            let dimensions = size.split(separator: ",").compactMap {
+                Double($0.trimmingCharacters(in: .whitespaces))
+            }
+            return Self(name: value("Device Name:"), pixels: dimensions.sorted())
+        }
+    }
+
+    static func matching(_ panels: [Self], width: Double, height: Double) throws -> String {
+        let size = [width, height].sorted()
+        let matches = panels.filter { panel in
+            panel.pixels.count == 2 && zip(panel.pixels, size).allSatisfy {
+                $0 > 0 && $1 > 0 && abs($0 - $1) <= 1
+            }
+        }
+        guard matches.count == 1, let panel = matches.first, !panel.name.isEmpty else {
+            throw ToolError("Could not identify the app’s screen. Show the app full screen or choose a specific display.")
+        }
+        return panel.name
+    }
+}
+
 extension LabDevice {
     func record(seconds: Int, display: String = "primary", movies: URL? = nil,
                 simulatorTool: URL = URL(fileURLWithPath: "/usr/bin/xcrun"),
@@ -52,7 +89,7 @@ extension LabDevice {
                 }
                 try Task.checkCancellation()
                 try await authorize()
-                try await Self.preserveRecordingDuration(movie, seconds: seconds)
+                try await Self.preserveRecordingDuration(movie, seconds: seconds, display: display)
             }
             try Task.checkCancellation()
             try await authorize()
@@ -70,7 +107,7 @@ extension LabDevice {
     /// simctl can stop emitting samples while the display is still, even
     /// producing a one-frame movie. Remux the compressed frames with their
     /// original timestamps and explicitly end the final sample at the target.
-    static func preserveRecordingDuration(_ movie: URL, seconds: Int) async throws {
+    static func preserveRecordingDuration(_ movie: URL, seconds: Int, display: String = "primary") async throws {
         let asset = AVURLAsset(url: movie)
         let failure = ToolError("The simulator could not finalize the video for the requested duration.")
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw failure }
@@ -111,14 +148,14 @@ extension LabDevice {
             }
             guard input.append(sample) else { throw failure }
         }
-        var hasFrames = false
+        var frameCount = 0
         while let sample = source.copyNextSampleBuffer() {
             // Discard the reader's old end-of-media marker.
             guard sample.numSamples > 0 else { continue }
             try await append(sample)
-            hasFrames = true
+            frameCount += sample.numSamples
         }
-        guard reader.status == .completed, hasFrames else { throw failure }
+        guard reader.status == .completed, frameCount > 0 else { throw failure }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: end, decodeTimeStamp: end)
         var marker: CMSampleBuffer?
         guard CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: true, makeDataReadyCallback: nil,
@@ -131,10 +168,46 @@ extension LabDevice {
         input.markAsFinished()
         await writer.finishWriting()
         try Task.checkCancellation()
-        guard writer.status == .completed, try await AVURLAsset(url: temporary).load(.duration) >= duration - tolerance else {
+        let finalized = AVURLAsset(url: temporary)
+        guard writer.status == .completed, try await finalized.load(.duration) >= duration - tolerance else {
             throw failure
         }
+        if frameCount == 1, !["primary", "primary-0", "internal"].contains(display.lowercased()),
+           let track = try await finalized.loadTracks(withMediaType: .video).first,
+           isBlackFrame(asset: finalized, track: track) {
+            throw ToolError("Display \(display) returned only one black frame. Activate the selected display. For iPhone Duo, unfold for the inner screen or choose Auto to record the app’s screen.")
+        }
         _ = try FileManager.default.replaceItemAt(movie, withItemAt: temporary)
+    }
+
+    /// An inactive Duo screen can produce a valid movie with one black frame.
+    /// A still UI is valid. Discard only a fully decoded, entirely black frame.
+    private static func isBlackFrame(asset: AVAsset, track: AVAssetTrack) -> Bool {
+        guard let decoder = try? AVAssetReader(asset: asset) else { return false }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        guard decoder.canAdd(output) else { return false }
+        decoder.add(output)
+        guard decoder.startReading() else { return false }
+        defer { if decoder.status == .reading { decoder.cancelReading() } }
+        guard let frame = output.copyNextSampleBuffer()?.imageBuffer,
+              CVPixelBufferGetPixelFormatType(frame) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(frame, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(frame) else { return false }
+        let width = CVPixelBufferGetWidth(frame), height = CVPixelBufferGetHeight(frame)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(frame)
+        guard width > 0, height > 0, bytesPerRow >= width * 4 else { return false }
+        // Lossy H.264 can decode solid black as 0–2 out of 255. Check every
+        // visible RGB channel, ignoring alpha and any padding after the row.
+        for y in 0..<height {
+            let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt8.self)
+            for x in stride(from: 0, to: width * 4, by: 4) {
+                if row[x] > 2 || row[x + 1] > 2 || row[x + 2] > 2 { return false }
+            }
+        }
+        return true
     }
 
     /// simctl needs SIGINT to finish writing the movie. Count from the first

@@ -87,6 +87,53 @@ final class SimctlLauncherTests: XCTestCase {
         XCTAssertEqual(env[xctest], "/Tests/AppTests.xctest")
     }
 
+    func testCaptureOffersTheSameAgentToBothLoadersInOneLaunch() async throws {
+        let shell = RecordingShell()
+        let helpers = "/Tools/A.dylib:/Tools/B.dylib"
+        let launcher = SimctlLauncher(shell: shell, inheritedLibraries: helpers + ":/old/VolyAgent.dylib")
+        let agent = URL(fileURLWithPath: "/Voly Runtime/current/VolyAgent.dylib")
+        _ = try await launcher.launch(deviceUDID: "D", bundleIdentifier: "com.test.App",
+                                      dylibPath: agent, capture: true)
+        XCTAssertEqual(shell.invocations.count, 1, "A second launch can repeat startup requests")
+        let launch = try XCTUnwrap(shell.invocations.first)
+        XCTAssertEqual(launch.arguments, ["simctl", "launch", "--terminate-running-process", "D", "com.test.App"])
+        let env = try XCTUnwrap(launch.environment)
+        XCTAssertEqual(env["SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"], helpers + ":" + agent.path)
+        XCTAssertEqual(env["SIMCTL_CHILD_XCTestBundleInjectPath"], agent.path)
+
+        // A simulator helper can rebuild the library list but still load the
+        // XCTest path. Nothing should be persisted for a later normal launch.
+        _ = try await launcher.launch(deviceUDID: "D", bundleIdentifier: "com.test.App", dylibPath: agent)
+        XCTAssertNil(shell.invocations.last?.environment?["SIMCTL_CHILD_XCTestBundleInjectPath"])
+    }
+
+    func testCapturePreservesXCTestEnvironmentAndRunnerLaunches() async throws {
+        let key = "SIMCTL_CHILD_XCTestBundleInjectPath"
+        let librariesKey = "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"
+        let agent = URL(fileURLWithPath: "/Voly/VolyAgent.dylib")
+        let cases: [(String, [String: String])] = [
+            ("com.test.App", [key: "/Xcode/libXCTestBundleInject.dylib"]),
+            ("com.test.App", [key: ""]),
+            ("com.test.App", ["SIMCTL_CHILD_XCTestConfigurationFilePath": "/Tests/run.xctestconfiguration"]),
+            ("com.test.App", ["SIMCTL_CHILD_XCInjectBundleInto": "/Tests/App"]),
+            ("com.test.App", [librariesKey: "/Xcode/libXCTestBundleInject.dylib"]),
+            ("com.test.App.xctrunner", [:]),
+            ("com.test.App.xctest", [:])
+        ]
+        for (bundle, settings) in cases {
+            let shell = RecordingShell()
+            shell.stubbedStdout = bundle + ": 1024"
+            _ = try await SimctlLauncher(shell: shell, inheritedLibraries: "").launch(
+                deviceUDID: "D", bundleIdentifier: bundle, dylibPath: agent,
+                additionalEnvironment: settings, capture: true)
+            let env = try XCTUnwrap(shell.invocations.first?.environment)
+            XCTAssertEqual(env[key], settings[key], bundle)
+            for (name, value) in settings where name != librariesKey { XCTAssertEqual(env[name], value) }
+            XCTAssertEqual(env[librariesKey], (settings[librariesKey].map { $0 + ":" } ?? "") + agent.path)
+            XCTAssertEqual(shell.invocations.count, 1)
+        }
+    }
+
     func testLaunchHonorsExplicitChildSettings() async throws {
         let shell = RecordingShell()
         let launcher = SimctlLauncher(shell: shell, inheritedLibraries: "/inherited.dylib")

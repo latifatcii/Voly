@@ -140,6 +140,13 @@ public struct SimctlLauncher {
         }
         libraries.append(dylibPath.path)
         env[Self.librariesKey] = libraries.joined(separator: ":")
+        // Some simulator launch helpers rebuild the insert list and also load
+        // the path from XCTestBundleInjectPath. Offer the same staged image
+        // through both channels on this single, explicit capture launch.
+        // Neither an existing test runner nor a normal relaunch should change.
+        if capture && !Self.hasTestContext(settings, libraries: libraries, bundleID: bundleIdentifier) {
+            env["SIMCTL_CHILD_XCTestBundleInjectPath"] = dylibPath.path
+        }
         let args = [
             "simctl", "launch", "--terminate-running-process",
             deviceUDID, bundleIdentifier,
@@ -161,6 +168,15 @@ public struct SimctlLauncher {
             return LaunchResult(deviceUDID: deviceUDID, bundleIdentifier: bundleIdentifier, pid: pid)
         }
         throw LauncherError.couldNotParsePid(stdout: stdout)
+    }
+
+    private static func hasTestContext(_ environment: [String: String], libraries: [String], bundleID: String) -> Bool {
+        if bundleID.hasSuffix(".xctrunner") || bundleID.hasSuffix(".xctest") { return true }
+        // A caller can intentionally pass an empty path. Preserve that too.
+        if environment.keys.contains(where: {
+            $0.hasPrefix("SIMCTL_CHILD_XCTest") || $0.hasPrefix("SIMCTL_CHILD_XCInjectBundle")
+        }) { return true }
+        return libraries.contains { ($0 as NSString).lastPathComponent == "libXCTestBundleInject.dylib" }
     }
 
     public func terminate(deviceUDID: String, bundleIdentifier: String) async {

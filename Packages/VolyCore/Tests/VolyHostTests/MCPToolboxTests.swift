@@ -902,6 +902,118 @@ extension MCPToolboxTests {
 }
 
 extension MCPToolboxTests {
+    func test_matrix_continues_after_motion_rechecks_direction_and_restores_settings() async throws {
+        actor Screen {
+            var language: String? = "en"
+            var direction = LayoutDirectionMode.leftToRight
+            var contrast = "disabled"
+            var offset = 0.0
+
+            func display(_ args: [String]) -> String {
+                if args.count == 5 { contrast = args[4] }
+                return contrast
+            }
+
+            func answer(_ command: Command) throws -> Response {
+                var refresh: LocalizationRefreshResult?
+                switch command {
+                case .setLocalizationOverride(let request):
+                    language = request.language
+                    direction = request.layoutDirectionMode
+                    offset = 0
+                    refresh = .init(updated: 2, unresolved: 0, ambiguous: 0,
+                                    notes: language == "fr" ? ["Fixture refresh note."] : [])
+                case .localizationState: break
+                case .describeScreen:
+                    offset += 1
+                    let x = language == "fr" ? offset : 0
+                    let root = MCPToolboxTests.node(1, "UIWindow", (0, 0, 393, 852), children: [
+                        MCPToolboxTests.node(2, "UILabel", (x, 40, 80, 30)) { $0.accessibilityIdentifier = "banner" }
+                    ])
+                    return .screenDescription(MCPToolboxTests.cartScreen(roots: [root]))
+                default: throw ToolError("Unexpected command")
+                }
+                // Direction reaches the visible view only after layout. Only
+                // the initial acknowledgement carries the refresh statistics.
+                return .localization(.init(
+                    available: ["en", "fr", "ar"].map { .init(code: $0, displayName: $0, isRightToLeft: $0 == "ar") },
+                    developmentLanguage: "en", systemLanguage: "en", activeOverride: language,
+                    layoutDirectionMode: direction, isLayoutRightToLeft: language == "ar" && offset >= 2,
+                    interceptedLookups: [], lastRefresh: refresh))
+            }
+        }
+        let screen = Screen()
+        inspector.appList = [.init(id: "peer", name: "Shop", bundleIdentifier: "com.example.shop", pid: 1,
+                                   simulatorUDID: UUID().uuidString, simulatorName: "Phone", isShownInVoly: true)]
+        inspector.allowsDeviceControls = true
+        inspector.answer = { command, _ in try await screen.answer(command) }
+        let toolbox = MCPToolbox(inspector: inspector, lab: InspectionLab { _, args, _ in await screen.display(args) })
+        let result = await toolbox.call("run_ui_matrix", arguments: [
+            "languages": ["fr", "ar"], "contrast": ["high"], "config": ["checks": [["id": "banner", "rule": "exists"]]]
+        ])
+        let rows = try XCTUnwrap(result?.structuredContent?["results"]?.arrayValue, result?.text ?? "")
+        XCTAssertEqual(rows.count, 2)
+        let moving = try XCTUnwrap(rows.first)
+        XCTAssertEqual(moving["layoutSettled"], false)
+        XCTAssertEqual(moving["partial"], true)
+        XCTAssertEqual(moving["audit"]?["skipped"], 1)
+        XCTAssertEqual(moving["audit"]?["passed"], 0)
+        XCTAssertEqual(moving["audit"]?["violations"], 0)
+        XCTAssertNil(moving["observedAudit"])
+        XCTAssertTrue(result?.text.contains("Layout did not settle") == true)
+        XCTAssertTrue(result?.text.contains("Fixture refresh note.") == true)
+        let settled = try XCTUnwrap(rows.last)
+        XCTAssertEqual(settled["layoutSettled"], true)
+        XCTAssertEqual(settled["direction"], "RTL")
+        XCTAssertEqual(settled["localization"]?["updated"], 2)
+        XCTAssertEqual(settled["partial"], false)
+        XCTAssertEqual(settled["audit"]?["passed"], 1)
+        XCTAssertEqual(result?.structuredContent?["partial"], true)
+        XCTAssertEqual(result?.structuredContent?["restored"], true)
+        let language = await screen.language, direction = await screen.direction, contrast = await screen.contrast
+        XCTAssertEqual(language, "en")
+        XCTAssertEqual(direction, .leftToRight)
+        XCTAssertEqual(contrast, "disabled")
+    }
+
+    func test_unstable_matrix_omits_issue_report_and_empty_screen_remains_an_error() async throws {
+        actor Motion {
+            var x = 0.0
+            func next() -> Double { x += 1; return x }
+        }
+        let motion = Motion()
+        inspector.allowsReports = true
+        inspector.answer = { command, _ in
+            guard case .describeScreen = command else { throw ToolError("Unexpected command") }
+            let root = Self.node(1, "UIWindow", (await motion.next(), 0, 393, 852))
+            return .screenDescription(Self.cartScreen(roots: [root]))
+        }
+        let result = try await call("run_ui_matrix", ["issue_report": true])
+        XCTAssertFalse(result.isError, result.text)
+        XCTAssertEqual(result.structuredContent?["partial"], true)
+        XCTAssertNil(result.structuredContent?["html"])
+        XCTAssertTrue(result.text.contains("No issue report was captured"))
+        inspector.answer = { _, _ in .screenDescription(Self.cartScreen(roots: [])) }
+        let missing = try await call("run_ui_matrix")
+        XCTAssertTrue(missing.isError)
+        XCTAssertTrue(missing.text.contains("No visible screen"), missing.text)
+    }
+
+    func test_matrix_stops_sampling_if_access_is_revoked() async throws {
+        inspector.answer = { [weak inspector] command, _ in
+            guard let inspector, case .describeScreen = command else { throw ToolError("Unexpected command") }
+            // The first read is the baseline, the second is the first layout sample.
+            let count = inspector.sent.count
+            if count == 2 { inspector.accessLevel = .off }
+            let root = Self.node(1, "UIWindow", (Double(count), 0, 393, 852))
+            return .screenDescription(Self.cartScreen(roots: [root]))
+        }
+        let result = try await call("run_ui_matrix")
+        XCTAssertTrue(result.isError)
+        XCTAssertTrue(result.text.contains("permission was revoked"), result.text)
+        XCTAssertEqual(describeRequests().count, 2)
+    }
+
     func test_language_matrix_restores_each_process_and_requires_explicit_handles() async throws {
         inspector.appList = [FakeInspector.shop, FakeInspector.notes]
         inspector.answer = { command, _ in
@@ -1212,6 +1324,20 @@ extension MCPToolboxTests {
         XCTAssertGreaterThanOrEqual(describeRequests().count,3)
         let rule = await agent.rule
         XCTAssertNil(rule)
+    }
+
+    func test_open_url_preserves_empty_path_and_explicit_slash() async throws {
+        _ = useDiagnostics()
+        let links = ["ty://?Page=Search&Query=kalem", "ty:///?Page=Search&Query=kalem"]
+        for link in links {
+            let result = try await call("open_url", ["url": .string(link)])
+            XCTAssertFalse(result.isError, result.text)
+        }
+        let received = inspector.sent.compactMap { entry -> String? in
+            guard case .openURL(let url) = entry.command else { return nil }
+            return url.absoluteString
+        }
+        XCTAssertEqual(received, links)
     }
 
     func test_pinned_links_do_not_keep_secrets_and_can_verify_destination() async throws {

@@ -25,7 +25,7 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
 
 1. Download `Voly-<version>.dmg` from [Releases](https://github.com/latifatcii/Voly/releases).
 2. Open it and drag **Voly** into **Applications**.
-3. Open Voly. The 2.1.2 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
+3. Open Voly. The 2.1.3 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
 
 Requirements: macOS 14 or later, and Xcode with at least one iOS Simulator runtime. Runtime integration is verified on Xcode 26.2 with the iOS 18.3 and 26.2 simulator runtimes and on Xcode 27.2 with the iOS 27.2 runtime; on a runtime it can't work with, Voly says so instead of guessing. Simulators are shown by Simulator.app through Xcode 26 and by Device Hub from Xcode 27; Voly works next to either.
 
@@ -350,7 +350,7 @@ scripts/package-release.sh
 
 # Distribution build using a local Developer ID Application identity
 # Optionally export VOLY_NOTARY_PROFILE with a stored notarytool profile
-VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.1.2
+VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.1.3
 ```
 
 ```

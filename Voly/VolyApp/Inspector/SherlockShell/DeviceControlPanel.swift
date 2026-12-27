@@ -28,7 +28,7 @@ struct DeviceControlPanel: View {
     @State private var distance = 0.0
     @State private var speed = 12.0
     @State private var seconds = 10
-    @State private var recordingDisplay = "primary"
+    @State private var recordingDisplay = "auto"
     @State private var customDisplay = ""
     @State private var pending: Action?
     @State private var operation: Task<Void, Never>?
@@ -99,7 +99,7 @@ struct DeviceControlPanel: View {
             route = nil
             latitude = ""
             longitude = ""
-            recordingDisplay = "primary"
+            recordingDisplay = "auto"
             customDisplay = ""
             movie = nil
             if operation == nil { message = "" }
@@ -310,16 +310,23 @@ struct DeviceControlPanel: View {
     }
 
     private var recording: some View {
-        let target = recordingDisplay == "custom" ? customDisplay.trimmingCharacters(in: .whitespacesAndNewlines) : recordingDisplay
+        let selected = android && recordingDisplay == "auto" ? "primary" : recordingDisplay
+        let target = selected == "custom" ? customDisplay.trimmingCharacters(in: .whitespacesAndNewlines) : selected
         return VolySection("Record display") {
             VStack(alignment: .leading, spacing: 10) {
                 Picker("Screen", selection: $recordingDisplay) {
-                    Text("Primary").tag("primary")
-                    if !android {
-                        Text("iPhone Duo · Second screen").tag("primary-1")
+                    if android {
+                        Text("Primary").tag("auto")
+                    } else {
+                        Text("Auto · App screen").tag("auto")
+                        Text("Primary · Duo outer screen").tag("primary")
+                        Text("iPhone Duo · Inner screen").tag("primary-1")
                         Text("External").tag("external")
                     }
                     Text(android ? "Physical display ID…" : "Screen name or ID…").tag("custom")
+                }
+                if !android && recordingDisplay == "primary-1" {
+                    Text("Unfold iPhone Duo before recording its inner screen.").foregroundStyle(VolyTheme.dim)
                 }
                 if recordingDisplay == "custom" {
                     TextField(android ? "Decimal physical display ID" : "Screen name, ID or UUID", text: $customDisplay)
@@ -329,7 +336,7 @@ struct DeviceControlPanel: View {
                     Stepper("Duration · \(seconds) s", value: $seconds, in: 1...60)
                     Spacer()
                     Button { apply("record", ["seconds": .int(Int64(seconds)), "display": .string(target)],
-                                   confirm: "Record display \(target) for \(seconds) seconds?",
+                                   confirm: target == "auto" ? "Record the app’s display for \(seconds) seconds?" : "Record display \(target) for \(seconds) seconds?",
                                    reason: "All apps and notifications on this screen will be visible. Voly saves the unmasked video to Movies/Voly.") }
                     label: { Label("Record…", systemImage: "record.circle") }
                     .disabled(target.isEmpty || target.utf8.count > 64)

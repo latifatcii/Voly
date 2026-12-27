@@ -68,7 +68,9 @@ extension MCPToolbox {
             Check up to 24 combinations of language, appearance, text size, contrast and device. \
             Omitted dimensions keep the current value. Checks use the same config as audit_screen. \
             Device-wide changes require device controls and full write permission. Restores settings \
-            after the run. If an app overrides appearance, the requested checks are unverified and +            observedAudit describes the actual theme. Activity recreation can change the screen. Check partial rows.
+            after the run. If an app overrides appearance, the requested checks are unverified and \
+            observedAudit describes the actual theme. A moving layout produces a partial row with \
+            layoutSettled=false. Activity recreation can change the screen. Check partial rows.
             """, inputSchema: schema([
                 app, ("config", matrixConfigSchema),
                 ("languages", array(string("A language code from get_app_state."))),
@@ -171,6 +173,15 @@ extension MCPToolbox {
         try await display?.prepare(DisplaySetting.allCases.filter { plan.variants[0][$0] != nil })
         var languageChanged = false
         var failure: Error?
+        func requireAccess() async throws {
+            try Task.checkCancellation()
+            if plan.device != nil { return try await requireDevicePermission() }
+            let access = await inspector.access
+            let temporary = await inspector.temporaryWriteTarget
+            guard access == .full || (!multiple && access == .readOnly && temporary == app.id) else {
+                throw ToolError("Write permission was revoked.")
+            }
+        }
         do {
             for variant in plan.variants {
                 guard ContinuousClock.now < deadline else { throw ToolError("Test exceeded 115 seconds. Run a smaller batch.") }
@@ -181,15 +192,9 @@ extension MCPToolbox {
                     try await display?.apply(key, value: value)
                 }
                 for language in plan.languages {
-                    try Task.checkCancellation()
+                    try await requireAccess()
                     guard ContinuousClock.now < deadline else { throw ToolError("Test exceeded 115 seconds. Run a smaller batch.") }
-                    let access = await inspector.access
-                    let temporary = await inspector.temporaryWriteTarget
-                    guard access == .full || (!multiple && plan.device == nil && access == .readOnly && temporary == app.id) else {
-                        throw ToolError("Write permission was revoked.")
-                    }
-                    if plan.device != nil { try await requireDevicePermission() }
-                    var state: LocalizationState?
+                    var refresh: LocalizationRefreshResult?
                     if let initial = plan.initial {
                         let set = LocalizationOverrideRequest(language: language ?? initial.activeOverride,
                             layoutDirectionMode: plan.forceRTL ? .rightToLeft : .followLanguage, refreshUI: true)
@@ -197,11 +202,26 @@ extension MCPToolbox {
                         guard case .localization(let applied) = try await send(.setLocalizationOverride(set), to: app) else {
                             throw ToolError("No response for the language change.")
                         }
-                        state = applied
+                        refresh = applied.lastRefresh
                     }
-                    var screen = try await settledScreen(app, expected: variant)
-                    var notes = state?.lastRefresh?.notes ?? []
-                    var invalid = false
+                    let sample = try await sampleLayout(app, expected: variant, requireAccess: requireAccess)
+                    try await requireAccess()
+                    var screen = sample.screen
+                    var state: LocalizationState?
+                    if plan.initial != nil {
+                        // UIKit may still be propagating direction to the visible view
+                        // when the override is acknowledged. Read the observed layout.
+                        guard case .localization(let current) = try await send(.localizationState, to: app) else {
+                            throw ToolError("Could not verify localization after layout.")
+                        }
+                        state = current
+                        refresh = refresh ?? current.lastRefresh
+                    }
+                    var notes = refresh?.notes ?? []
+                    var invalid = !sample.settled
+                    if !sample.settled {
+                        notes.append("Layout did not settle across consecutive reads. Checks for this variant are unverified.")
+                    }
                     if screen.topViewController != baseline.topViewController || screen.bundleIdentifier != baseline.bundleIdentifier {
                         notes.append("The active screen changed.")
                         invalid = true
@@ -215,7 +235,7 @@ extension MCPToolbox {
                         notes.append("The app did not adopt the requested \(expectedRTL ? "RTL" : "LTR") layout.")
                         invalid = true
                     }
-                    if let refresh = state?.lastRefresh, refresh.unresolved + refresh.ambiguous > 0 {
+                    if let refresh, refresh.unresolved + refresh.ambiguous > 0 {
                         notes.append("\(refresh.unresolved) unresolved and \(refresh.ambiguous) ambiguous strings. Rebuild the screen to verify.")
                     }
                     var unstable: AuditReport?
@@ -227,8 +247,14 @@ extension MCPToolbox {
                                 invalid = true
                             }
                             screen = verified
-                        } else { unstable = report }
+                        } else {
+                            unstable = report
+                            notes += report.notes
+                        }
                     }
+                    try await requireAccess()
+                    let unstableRow = !sample.settled || unstable != nil
+                    if exporting && unstableRow { notes.append("No issue report was captured for this unstable variant.") }
                     let mismatches = variant.filter { !$0.key.matches($0.value, screen: screen, platform: app.platform) }
                     let appearanceOnly = !invalid && unstable == nil && mismatches.count == 1 && mismatches[.appearance] != nil
                     for (setting, value) in mismatches {
@@ -239,7 +265,7 @@ extension MCPToolbox {
                         }
                     }
                     invalid = invalid || !mismatches.isEmpty
-                    var report = unstable ?? ScreenAudit.run(screen, platform: app.platform, config: config)
+                    var report = unstable ?? ScreenAudit.run(screen, platform: app.platform, config: config, checksOnly: !sample.settled)
                     // Preserve actual-screen findings without crediting them
                     // to an untested theme or double-counting its failures.
                     let observedAudit = appearanceOnly ? report : nil
@@ -251,8 +277,9 @@ extension MCPToolbox {
                         report = AuditReport(screen, platform: app.platform, findings: unknown, notes: notes, incomplete: true)
                     }
                     try result.append(report, screen: screen, app: app, notes: notes, language: language,
-                                      state: state, variant: variant, observedAudit: observedAudit)
-                    if exporting {
+                                      state: state, refresh: refresh, layoutSettled: sample.settled,
+                                      variant: variant, observedAudit: observedAudit)
+                    if exporting && !unstableRow {
                         guard !invalid, let row = result.rows.last, let findings = row["audit"], await inspector.allowsReports else {
                             throw ToolError("The requested condition was not verified. No report was captured.")
                         }
@@ -261,7 +288,7 @@ extension MCPToolbox {
                         let export = try await issueReportHTML(request, app, report: findings)
                         result.html = export.structuredContent?["html"]
                     }
-                    if images && (!invalid || appearanceOnly) {
+                    if images && !unstableRow && (!invalid || appearanceOnly) {
                         guard case .screenshot(let shot) = try await send(.captureScreenshot(.application), to: app),
                               let thumb = MCPImage.fit(png: shot.png, maxDimension: 720) else { throw ToolError("Could not capture the app.") }
                         result.addImage(thumb.png)
@@ -294,20 +321,28 @@ extension MCPToolbox {
         if let failure { throw failure }
     }
 
-    private func settledScreen(_ app: MCPApp, expected: [DisplaySetting: String]) async throws -> ScreenDescription {
+    private func sampleLayout(_ app: MCPApp, expected: [DisplaySetting: String], requireAccess: () async throws -> Void) async throws
+        -> (screen: ScreenDescription, settled: Bool) {
         try await Task.sleep(for: .milliseconds(app.platform == .android ? 550 : 150))
         var prior: ScreenDescription?
         for attempt in 0..<10 {
+            try await requireAccess()
             let current = try await describeScreen(.init(), in: app)
+            try Task.checkCancellation()
             if !current.roots.isEmpty, let prior, current.topViewController == prior.topViewController,
                current.labViews.map(\.frame) == prior.labViews.map(\.frame),
                attempt == 9 || expected.allSatisfy({ $0.key.matches($0.value, screen: current, platform: app.platform) }) {
-                return current
+                return (current, true)
             }
             prior = current
-            try await Task.sleep(for: .milliseconds(160))
+            if attempt < 9 { try await Task.sleep(for: .milliseconds(160)) }
         }
-        throw ToolError("Layout did not settle after changing the screen settings.")
+        guard let latest = prior, !latest.roots.isEmpty else {
+            throw ToolError("No visible screen after changing the screen settings.")
+        }
+        // Keep the final observation for context only. A moving banner or
+        // other animation should not prevent testing later variants.
+        return (latest, false)
     }
 }
 
@@ -320,7 +355,8 @@ private struct MatrixSummary {
     var partial = false
 
     mutating func append(_ report: AuditReport, screen: ScreenDescription, app: MCPApp, notes: [String],
-                         language: String?, state: LocalizationState?, variant: [DisplaySetting: String],
+                         language: String?, state: LocalizationState?, refresh: LocalizationRefreshResult?,
+                         layoutSettled: Bool, variant: [DisplaySetting: String],
                          observedAudit: AuditReport?) throws {
         let direction = state.map { $0.isLayoutRightToLeft ? "RTL" : "LTR" } ?? "current"
         let language = language ?? state?.activeOverride ?? state?.systemLanguage ?? "current"
@@ -345,12 +381,13 @@ private struct MatrixSummary {
                      "requested": .object(Dictionary(uniqueKeysWithValues: variant.map { ($0.key.rawValue, .string($0.value)) })),
                      "width": .double(screen.screenSize.width), "height": .double(screen.screenSize.height),
                      "notes": .array(notes.map(JSONValue.string)), "partial": .bool(incomplete),
+                     "layoutSettled": .bool(layoutSettled),
                      "audit": try .parse(JSONEncoder().encode(report))]
         if let observedAudit {
             row["observedAudit"] = try .parse(JSONEncoder().encode(observedAudit))
             lines.append("Observed \(screen.appearance) · \(observedAudit.summary)")
         }
-        if let refresh = state?.lastRefresh {
+        if let refresh {
             row["localization"] = try .parse(JSONEncoder().encode(refresh))
         }
         rows.append(.object(row))
