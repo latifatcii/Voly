@@ -8,6 +8,14 @@ nonisolated(unsafe) private let log = Logger(
     category: "Injection"
 )
 
+#if targetEnvironment(simulator)
+@_cdecl("voly_agent_install_network")
+public func voly_agent_install_network() {
+    guard AgentGate.networkInjectionEnabled, Bundle.main.bundleURL.pathExtension == "app" else { return }
+    NetworkTransport.install()
+}
+#endif
+
 /// Called by `VolyAgentLoader.m` on the main thread after
 /// `UIApplicationDidFinishLaunchingNotification` fires. Never called elsewhere.
 ///

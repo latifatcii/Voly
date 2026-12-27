@@ -1,0 +1,288 @@
+import Foundation
+import VolyModels
+import VolyProtocol
+
+extension MCPToolbox {
+    static let diagnosticsTools: [MCPTool] = {
+        let rule = [("method",string("HTTP method")), ("host",string("Exact test host without scheme")),
+                    ("path",string("Exact path beginning with /")), ("status",integer("HTTP status 200–599")),
+                    ("body",string("Synthetic JSON response (max 32 KiB)")), ("timeout",boolean("Simulate a timeout")),
+                    ("delay_ms",integer("Extra delay in milliseconds")), ("once",boolean("Use once, default true")),
+                    ("ttl_seconds",integer("Expires after 1–300 seconds"))]
+        let trace = [app, ("after", integer("Exclusive process event cursor")), ("limit",integer("1–200 events")),
+                     ("query",string("Space-separated route text, host:, method:, status:>=400, slow:>300ms or mocked:true"))]
+        let target = ["method","host","path","status"]
+        return [
+            MCPTool(name:"diagnostics_status", title:"Check agent connection and access", description:"Verify the live host, list diagnostic scopes, tool count and up to 50 tool names and timestamps. No arguments are logged.", inputSchema:schema([])),
+            MCPTool(name:"saved_links", title:"List favorite test links", description:"Session favorites for this app. Requires device controls.", inputSchema:schema([app])),
+            MCPTool(name:"save_link", title:"Pin or remove a test link", description:"Manage session links for this app. No credentials, query or fragment.", inputSchema:schema([app,("url",string("Test deep link")),("remove",boolean("Forget the link"))],required:["url"]), changesApp:true),
+            MCPTool(name:"trace_read", title:"Read network activity", description:"Bounded redacted HTTP summaries, latency histogram, repeated routes and coverage. Requires Network summaries.", inputSchema:schema(trace)),
+            MCPTool(name:"wait_for_request", title:"Wait for an HTTP event", description:"Wait for a matching completed event after a cursor in the selected process.", inputSchema:schema(trace + [("timeout_ms",integer("250–30000"))])),
+            MCPTool(name:"trace_pause", title:"Pause or resume capture", description:"Control local simulator metadata recording.", inputSchema:schema([app,("paused",boolean("Pause if true")),("inspect_json",boolean("Capture JSON keys and types on supported callbacks"))],required:["paused"]), changesApp:true),
+            MCPTool(name:"trace_clear", title:"Clear recorded requests", description:"Remove buffered network events.", inputSchema:schema([app]), changesApp:true),
+            MCPTool(name:"capture_launch", title:"Relaunch with startup capture", description:"Restart the selected debug app for early network inspection. Refresh list_apps for the new process.",inputSchema:schema([app]),changesApp:true),
+            MCPTool(name:"mock_set", title:"Simulate an HTTP response", description:"Set one short-lived exact test route. Requires network simulation permission.",inputSchema:schema([app] + rule,required:target),changesApp:true),
+            MCPTool(name:"mock_clear", title:"Remove response rule", description:"Remove this app’s mock.",inputSchema:schema([app]),changesApp:true),
+            MCPTool(name:"throttle",title:"Simulate latency or offline",description:"Delay supported app requests or simulate offline. Zero delay and offline=false restore normal behavior.",inputSchema:schema([app,("delay_ms",integer("0–10000")),("offline",boolean("Simulate offline")),("ttl_seconds",integer("1–300"))]),changesApp:true),
+            MCPTool(name:"response_contract",title:"Check a JSON contract",description:"Save, compare or forget a response schema in session memory using a visible event ID.",inputSchema:schema([app,("id",integer("Event ID")),("action",string("Operation",options:["save","compare","remove"]))],required:["id","action"]),changesApp:true),
+            MCPTool(name:"run_scenario",title:"Verify a simulated failure",description:"Install a one-shot response, optionally open a deep link, require an actual hit, wait for an element and verify saved checks. Cleans up on exit.",inputSchema:schema([app]+rule+[("url",string("Optional test deep link")),("accessibility_id",string("Expected visible stable identifier")),("expected_text",string("Require this text in the visible target after the response")),("config",["type":"object"]),("timeout_ms",integer("250–30000"))],required:target+["accessibility_id"]),changesApp:true),
+            MCPTool(name:"performance_sample",title:"Read performance counters",description:"Sample available process CPU, memory, frames and responsiveness on demand.",inputSchema:schema([app])),
+            MCPTool(name:"app_console",title:"Inspect recent console output",description:"Selected process only. Sensitive lines filtered, max 100 lines. Requires separate console permission.",inputSchema:schema([app,("filter",string("Local text filter"))])),
+            MCPTool(name:"create_issue_report",title:"Build a local issue report",description:"Standalone HTML with masked pixels, device information, checks and optional notes. Review before sharing.",inputSchema:schema([app,("config",["type":"object"]),("steps",string("Reproduction notes")),("mask_ids",["type":"array","items":["type":"integer"]]),("snapshot",string("Optional baseline id"))])),
+            MCPTool(name:"design_diff",title:"Compare a reference PNG",description:"Compare the app image with a same-aspect reference. Returns changed pixels and a difference image.",inputSchema:schema([app,("png",string("Base64 reference PNG up to 4 MiB")),("tolerance",integer("0–255 per channel")),("skip_top",integer("Top percent to exclude")),("skip_bottom",integer("Bottom percent to exclude")),("include_capture",boolean("Also include unmasked app image"))],required:["png"]))
+        ]
+    }()
+
+    func diagnostics(_ name: String, _ args: Arguments) async throws -> MCPToolResult {
+        if name == "diagnostics_status" {
+            let permissions = await diagnosticPermissions()
+            return .report("Connected · \(tools.count) tools. Permissions apply to the current Voly session.",
+                           data:["permissions":permissions, "tools":.int(Int64(tools.count)), "calls":.array(await inspector.diagnosticHistory())])
+        }
+        let app = try await targetApp(args)
+        if name == "create_issue_report" || name == "design_diff" {
+            guard await inspector.allowsReports else { throw ToolError("Enable Issue reports in AI Agents → Diagnostics.") }
+            if name == "design_diff" { return try await designDiff(args, app) }
+            return try await issueReport(args, app)
+        }
+        let device = try LabDevice(app: app)
+        switch name {
+        case "saved_links", "save_link":
+            guard await inspector.allowsDeviceControls else { throw ToolError("Enable Simulator controls to access favorites.") }
+            if name == "saved_links" { return try await diagnosticsState.links(app: app) }
+            guard let url = args.string("url"), await inspector.access == .full else { throw ToolError("Select a URL and enable changes.") }
+            return try await diagnosticsState.links(app: app, url: url, remove: args.bool("remove") ?? false)
+        case "app_console":
+            guard await inspector.allowsConsole, let pid = app.pid, pid > 0 else {
+                throw ToolError("Choose a simulator process and enable App console in AI Agents → Diagnostics.")
+            }
+            let output = try await device.android
+                ? device.adb(["logcat","-d","--pid=\(pid)","-t","300","-v","brief"])
+                : device.sim("spawn", ["log","show","--last","30s","--style","compact","--predicate","processID == \(pid)"])
+            guard await inspector.allowsConsole, await inspector.apps().contains(where: { $0.id == app.id }) else {
+                throw ToolError("Console permission or process changed.")
+            }
+            let lines = Self.consoleLines(output, filter: args.string("filter") ?? "")
+            return .report(lines.joined(separator:"\n"), data:["lines":.array(lines.map(JSONValue.string))])
+        case "performance_sample":
+            guard await inspector.allowsPerformance else { throw ToolError("Enable Performance metrics in AI Agents → Diagnostics.") }
+            let data = try await debugAction("telemetry", [:], app)
+            return .report(String(decoding:data.encoded(),as:UTF8.self),data:data)
+        case "capture_launch":
+            guard await inspector.allowsDeviceControls, await inspector.allowsNetworkRead, await inspector.access == .full else {
+                throw ToolError("Launch capture needs device controls, network summaries and full editing permission.")
+            }
+            guard await lab.reserve(device.lockKey) else { throw ToolError("Wait for the active device operation.") }
+            guard await diagnosticsState.reserve(app.id) else {
+                await lab.release(device.lockKey)
+                throw ToolError("Wait for the active network simulation.")
+            }
+            do { try await inspector.captureLaunch(app) }
+            catch {
+                await diagnosticsState.release(app.id)
+                await lab.release(device.lockKey)
+                throw error
+            }
+            await diagnosticsState.release(app.id)
+            await lab.release(device.lockKey)
+            return .text("Started \(app.name) with launch capture. Reconnect to the new process in list_apps.")
+        default: break
+        }
+        guard await inspector.allowsNetworkRead else { throw ToolError("Enable Network summaries in AI Agents → Diagnostics.") }
+        if name == "trace_read" || name == "wait_for_request" || name == "response_contract" {
+            return try await trace(name,args,app)
+        }
+        guard await inspector.allowsNetworkChanges, await inspector.access == .full else {
+            throw ToolError("Enable Network simulation and Allow Agents to Change the App.")
+        }
+        guard await diagnosticsState.reserve(app.id) else { throw ToolError("Another network change is in progress.") }
+        do {
+            let result = try await changeNetwork(name,args,app)
+            await diagnosticsState.release(app.id)
+            return result
+        } catch {
+            await diagnosticsState.release(app.id)
+            throw error
+        }
+    }
+
+    static func consoleLines(_ output: String, filter: String) -> [String] {
+        output.split(separator:"\n").suffix(1000).compactMap { line -> String? in
+            let value = String(line.prefix(1024))
+            guard value.range(of:#"(?i)authorization|bearer|cookie|password|passcode|secret|session[_-]?id|token|api[_-]?key|private key|https?://[^ ]*\?|[\w.+-]+@[\w.-]+|\b[A-Za-z0-9_\-]{32,}\b"#,options:.regularExpression) == nil,
+                  filter.isEmpty || value.localizedCaseInsensitiveContains(filter) else { return nil }
+            return value
+        }.suffix(100).map { $0 }
+    }
+
+    private func debugAction(_ name: String, _ input: [String:JSONValue], _ app: MCPApp) async throws -> JSONValue {
+        let command = DebugAction(name:name,payload:String(decoding:JSONValue.object(input).encoded(),as:UTF8.self))
+        let reply = try await send(.debugAction(command), to:app)
+        if case .error(let error) = reply { throw error }
+        guard case .debugResult(let result) = reply, result.name == name, result.payload.utf8.count <= 4_194_304,
+              let data = try? JSONValue.parse(Data(result.payload.utf8)), data.objectValue != nil else {
+            throw ToolError("No diagnostics response. Relaunch this debug app with the latest Voly agent.")
+        }
+        if let error = data["error"]?.stringValue, !error.isEmpty { throw ToolError(error) }
+        return data
+    }
+
+    private func trace(_ name:String, _ args:Arguments, _ app:MCPApp) async throws -> MCPToolResult {
+        let deadline = ContinuousClock.now.advanced(by:.milliseconds(min(30000,max(250,args.int("timeout_ms") ?? 5000))))
+        var cursor = max(0,args.int("after") ?? 0)
+        let limit = min(200,max(1,args.int("limit") ?? 200))
+        let query = args.string("query") ?? ""
+        repeat {
+            try Task.checkCancellation()
+            var request: [String: JSONValue] = ["limit": .int(Int64(limit))]
+            if cursor > 0 || args.int("after") != nil || name == "wait_for_request" { request["after"] = .int(Int64(cursor)) }
+            if name == "response_contract", let id = args.int("id"), id > 0 {
+                request["after"] = .int(Int64(id-1))
+                request["limit"] = 1
+            }
+            let data = try await debugAction("trace_read",request,app)
+            guard await inspector.allowsNetworkRead else { throw ToolError("Network permission was revoked.") }
+            var output = data.objectValue ?? [:]
+            var all = data["events"]?.arrayValue ?? []
+            if data["inspect_json"] == false { all = all.map(NetworkTraceWindow.withoutSchema) }
+            cursor = max(cursor,Int(all.compactMap { $0["id"]?.intValue }.max() ?? 0))
+            let events = all.filter { NetworkAnalysis.matches($0,query:query) }
+            if name == "response_contract" {
+                guard let id = args.int("id"), let event = events.first(where:{ $0["id"]?.intValue == Int64(id) }) else {
+                    throw ToolError("Select an event still in the current capture.")
+                }
+                return try await diagnosticsState.contract(event,app:app,action:args.string("action") ?? "")
+            }
+            if name != "wait_for_request" || !events.isEmpty {
+                output["events"] = .array(events)
+                output["cursor"] = .int(Int64(cursor))
+                output["analytics"] = NetworkAnalysis.summarize(events)
+                let lines = events.suffix(25).map { event in
+                    "\(NetworkAnalysis.route(event)) · \(event["status"]?.intValue ?? 0) · \(Int(event["duration_ms"]?.doubleValue ?? 0)) ms"
+                }
+                return .report((["\(events.count) events · \(data["coverage"]?.stringValue ?? "limited coverage")"] + lines).joined(separator:"\n"),data:.object(output))
+            }
+            if all.count < limit || all.last?["id"]?.intValue == nil { try await Task.sleep(for:.milliseconds(200)) }
+        } while .now < deadline
+        throw ToolError("No matching network event before timeout. Check the process, coverage and capture state.")
+    }
+
+
+    static func validatedRule(_ args: Arguments) throws -> [String:JSONValue] {
+        let method = args.string("method")?.uppercased() ?? ""
+        guard ["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"].contains(method),
+              let host = args.raw["host"]?.stringValue?.lowercased(),
+              host.range(of:#"^[a-z0-9][a-z0-9.-]{0,252}\z"#,options:.regularExpression) != nil,
+              let path = args.raw["path"]?.stringValue, path.hasPrefix("/"), path.utf8.count <= 1024,
+              !path.contains(where:{ $0.isWhitespace || "*?#".contains($0) }),
+              let code = args.raw["status"]?.intValue, (200...599).contains(code) else {
+            throw ToolError("Use an exact method, host, path without query or wildcards, and HTTP status 200–599.")
+        }
+        let body = args.raw["body"]?.stringValue ?? ""
+        guard body.utf8.count <= 32768, body.isEmpty || (try? JSONValue.parse(Data(body.utf8))) != nil else {
+            throw ToolError("Supply a valid JSON response up to 32 KiB.")
+        }
+        let delay = args.int("delay_ms") ?? 0, ttl = args.int("ttl_seconds") ?? 60
+        guard (0...10000).contains(delay), (1...300).contains(ttl) else { throw ToolError("Use 0–10000 ms and 1–300 seconds.") }
+        return ["method":.string(method),"host":.string(host),"path":.string(path),"status":.int(code),
+                "delay_ms":.int(Int64(delay)),"ttl_seconds":.int(Int64(ttl)),"once":.bool(args.bool("once") ?? true),
+                "timeout":.bool(args.bool("timeout") ?? false),"body":.string(body),"rule_id":.string(UUID().uuidString)]
+    }
+
+    private func changeNetwork(_ name:String, _ args: Arguments, _ app: MCPApp) async throws -> MCPToolResult {
+        var values: [String:JSONValue] = [:]
+        switch name {
+        case "trace_pause":
+            guard let paused = args.bool("paused") else { throw ToolError("Choose paused=true or false.") }
+            values["paused"] = .bool(paused)
+            if let inspect = args.bool("inspect_json") { values["inspect_json"] = .bool(inspect) }
+        case "mock_set": values = try Self.validatedRule(args)
+        case "throttle":
+            let delay = args.int("delay_ms") ?? 0, ttl = args.int("ttl_seconds") ?? 60
+            guard (0...10000).contains(delay), (1...300).contains(ttl) else { throw ToolError("Invalid latency or expiry.") }
+            values = ["offline":.bool(args.bool("offline") ?? false),"delay_ms":.int(Int64(delay)),"ttl_seconds":.int(Int64(ttl))]
+        case "run_scenario":
+            let device = try LabDevice(app: app)
+            guard await lab.reserve(device.lockKey) else { throw ToolError("Wait for the active device operation.") }
+            do {
+                let result = try await scenario(args, app)
+                await lab.release(device.lockKey)
+                return result
+            } catch {
+                await lab.release(device.lockKey)
+                throw error
+            }
+        case "mock_clear","trace_clear": break
+        default: throw ToolError("Unknown network action.")
+        }
+        let result = try await debugAction(name,values,app)
+        return .report(result["message"]?.stringValue ?? "Applied to \(app.name).",data:result)
+    }
+
+    private func scenario(_ args:Arguments, _ app:MCPApp) async throws -> MCPToolResult {
+        var rule = try Self.validatedRule(args)
+        guard let ruleID = rule["rule_id"], let target = args.string("accessibility_id"), !target.isEmpty else {
+            throw ToolError("Provide the expected accessibility_id.")
+        }
+        let wait = min(30000,max(250,args.int("timeout_ms") ?? 10000))
+        var input: [String:JSONValue] = ["app":.string(app.id),"accessibility_id":.string(target),"timeout_ms":.int(Int64(wait))]
+        if let text = args.string("expected_text"), !text.isEmpty { input["text"] = .string(text) }
+        if let config = args.raw["config"] {
+            guard try AuditConfig.read(config.encoded()).checks?.isEmpty == false else { throw ToolError("Provide saved checks.") }
+            input["config"] = config
+        }
+        let current = try await debugAction("trace_read",["limit":1],app)
+        guard current["mock"]?.objectValue == nil, current["paused"]?.boolValue != true, current["offline"] != true, (current["delay_ms"]?.intValue ?? 0) == 0 else {
+            throw ToolError("Resume capture and remove active rules and latency or offline settings first.")
+        }
+        rule["once"] = true
+        rule["ttl_seconds"] = 45
+        let result: Result<MCPToolResult,Error>
+        do {
+            _ = try await debugAction("mock_set",rule,app)
+            if let link = args.string("url"), !link.isEmpty {
+                guard let url = URL(string:link), url.scheme != nil, await inspector.access == .full,
+                      await inspector.allowsNetworkChanges, case .urlResult(true,_) = try await send(.openURL(url:url),to:app)
+                else { throw ToolError("The test link could not be opened.") }
+            }
+            let deadline = ContinuousClock.now.advanced(by:.milliseconds(wait))
+            var cursor = current["events"]?.arrayValue?.last?["id"]?.intValue ?? 0
+            var match: JSONValue?
+            repeat {
+                try Task.checkCancellation()
+                guard await inspector.access == .full, await inspector.allowsNetworkChanges, await inspector.allowsNetworkRead else {
+                    throw ToolError("Permission revoked during scenario.")
+                }
+                let page = try await debugAction("trace_read",["limit":200, "after":.int(cursor)],app)
+                let events = page["events"]?.arrayValue ?? []
+                match = events.first { event in
+                    guard event["rule_id"] == ruleID, event["mocked"] == true else { return false }
+                    if rule["timeout"] == true {
+                        return event["status"] == 0 && ["timeout", "URL error -1001"].contains(event["error"]?.stringValue ?? "")
+                    }
+                    return event["status"] == rule["status"] && event["error"] == nil
+                }
+                if match != nil { break }
+                let next = events.last?["id"]?.intValue ?? cursor
+                if events.count < 200 || next <= cursor { try await Task.sleep(for:.milliseconds(200)) }
+                cursor = max(cursor, next)
+            } while .now < deadline
+            guard let hit = match else { throw ToolError("No confirmed mock hit. UI assertions were not run.") }
+            let state = try await runLabTool("wait_for_view",Arguments(.object(input)))
+            guard !state.isError else { throw ToolError(state.text) }
+            let checked = try await runAuditTool(input["config"] == nil ? "audit_screen" : "verify_fix",Arguments(.object(input)))
+            guard !checked.isError, let report = checked.structuredContent else { throw ToolError(checked.text) }
+            guard await inspector.access == .full, await inspector.allowsNetworkChanges, await inspector.allowsNetworkRead else {
+                throw ToolError("Permission revoked during verification.")
+            }
+            let passed = report["incomplete"] != true && report["violations"]?.intValue == 0 && (report["skipped"]?.intValue ?? 0) == 0
+            var outcome = MCPToolResult.report("Matched the one-shot response. \(state.text)\n\(checked.text)",
+                    data:["event":hit, "view":state.structuredContent ?? .null, "audit":report, "restored":true, "passed":.bool(passed)])
+            outcome.isError = !passed
+            result = .success(outcome)
+        } catch { result = .failure(error) }
+        do { _ = try await debugAction("mock_clear",["rule_id":ruleID],app) }
+        catch { throw ToolError("Could not confirm cleanup. Check the rule or wait for its 45-second expiry.") }
+        return try result.get()
+    }
+}

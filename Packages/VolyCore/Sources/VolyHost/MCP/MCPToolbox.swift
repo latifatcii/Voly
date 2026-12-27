@@ -17,6 +17,7 @@ public struct MCPToolbox: MCPToolProviding {
     /// How long an app gets to answer one command.
     private let commandTimeout: Duration
     let editHistory: LiveEditHistory
+    let diagnosticsState: DiagnosticsState
     let lab: InspectionLab
     /// Which apps can describe their screen, as far as it has been found out.
     private let screenSupport = ScreenSupport()
@@ -28,10 +29,12 @@ public struct MCPToolbox: MCPToolProviding {
         resolveSource: SourceResolver? = nil,
         captureSimulator: SimulatorCapture? = nil,
         editHistory: LiveEditHistory = LiveEditHistory(),
+        diagnosticsState: DiagnosticsState = DiagnosticsState(),
         lab: InspectionLab = InspectionLab()
     ) {
         self.inspector = inspector
         self.editHistory = editHistory
+        self.diagnosticsState = diagnosticsState
         self.lab = lab
         self.formatter = formatter
         self.commandTimeout = commandTimeout
@@ -51,7 +54,7 @@ public struct MCPToolbox: MCPToolProviding {
                 icon → AI Agents → Allow Agents to Inspect Apps.
                 """)
         case .readOnly where tool.changesApp:
-            if name != "relaunch_app", name != "apply_source_change", let allowed = await inspector.temporaryWriteTarget,
+            if !["relaunch_app", "apply_source_change", "capture_launch", "device_control", "run_scenario", "mock_set", "mock_clear", "throttle"].contains(name), let allowed = await inspector.temporaryWriteTarget,
                let target = try? await targetApp(Arguments(arguments)), target.id == allowed,
                var fields = arguments.objectValue {
                 fields["app"] = .string(allowed)
@@ -93,6 +96,7 @@ public struct MCPToolbox: MCPToolProviding {
         case "open_url": return try await openURL(arguments)
         case "set_user_default": return try await setUserDefault(arguments)
         case "relaunch_app": return try await relaunchApp(arguments)
+        case _ where Self.diagnosticsTools.contains(where: { $0.name == name }): return try await diagnostics(name, arguments)
         case _ where Self.labTools.contains(where: { $0.name == name }): return try await runLabTool(name, arguments)
         case _ where Self.historyTools.contains(where: { $0.name == name }): return try await runHistoryTool(name, arguments)
         case _ where Self.interactionTools.contains(where: { $0.name == name }): return try await runInteractionTool(name, arguments)
@@ -709,6 +713,14 @@ public struct MCPToolbox: MCPToolProviding {
 
     // MARK: - App state
 
+    func diagnosticPermissions() async -> JSONValue {
+        [
+            "network": .bool(await inspector.allowsNetworkRead), "simulation": .bool(await inspector.allowsNetworkChanges),
+            "device": .bool(await inspector.allowsDeviceControls), "performance": .bool(await inspector.allowsPerformance),
+            "console": .bool(await inspector.allowsConsole), "reports": .bool(await inspector.allowsReports)
+        ]
+    }
+
     private func getAppState(_ arguments: Arguments) async throws -> MCPToolResult {
         let app = try await targetApp(arguments)
         var lines = [Self.describe(app)]
@@ -722,7 +734,11 @@ public struct MCPToolbox: MCPToolProviding {
         if case .localization(let localization)? = try? await send(.localizationState, to: app) {
             lines.append(Self.describe(localization, platform: app.platform))
         }
-        return .text(lines.joined(separator: "\n"))
+        let scopes = await diagnosticPermissions()
+        let simulator = (app.simulatorUDID.map { app.platform == .android ? AndroidDevicePolicy.isEmulator($0) : UUID(uuidString: $0) != nil }) ?? false
+        lines.append("Diagnostics access · " + String(decoding: scopes.encoded(), as: UTF8.self))
+        return .report(lines.joined(separator: "\n"), data: ["permissions": scopes, "simulator": .bool(simulator),
+            "platform": .string(app.platform.rawValue), "writes": .bool(await inspector.access == .full)])
     }
 
     private static func describe(_ navigation: NavigationState, platform: MCPPlatform = .iOS) -> String {
@@ -1064,6 +1080,11 @@ public struct MCPToolbox: MCPToolProviding {
         }
         guard success else { return .error("The app did not open \(url.absoluteString)" + (error.map { ": \($0)" } ?? ".")) }
         await inspector.appDidChange(app.id)
+        if arguments.string("accessibility_id") != nil {
+            var input = arguments.raw
+            input["app"] = .string(app.id)
+            return try await runLabTool("wait_for_view", Arguments(.object(input)))
+        }
         return .text("Opened \(url.absoluteString) in \(app.name).")
     }
 

@@ -122,7 +122,7 @@ extension MCPToolbox {
 
     /// Ignore unrelated animated text or timers. A moving assertion must
     /// settle, otherwise it cannot pass just by crossing the expected value.
-    private func verify(
+    func verify(
         checks: AuditConfig, screen: ScreenDescription, app: MCPApp
     ) async throws -> (ScreenDescription?, AuditReport) {
         var previous = ScreenAudit.run(screen, platform: app.platform, config: checks, checksOnly: true)

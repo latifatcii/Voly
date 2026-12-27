@@ -87,7 +87,7 @@ check "the helper did not start Voly" test -z "$(voly_app_pid)"
 
 echo "== the first tool call starts Voly (confined to this simulator)"
 unset VOLY_MCP_NO_LAUNCH
-export VOLY_SCRIPTED_RUN=1 VOLY_SCRIPTED_SIMULATORS="$UDID"     # the helper passes these on
+export VOLY_SCRIPTED_RUN=1 VOLY_SCRIPTED_SIMULATORS="$UDID" VOLY_SCRIPTED_APPS="$BUNDLE" VOLY_DIAGNOSTICS_TESTS=1
 STARTED=$(printf '%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_apps","arguments":{}}}' \
     | "$VOLY" --mcp)
@@ -130,6 +130,9 @@ class Result:
         self.images = [base64.b64decode(p["data"]) for p in parts if p["type"] == "image"]
 
 def call(name, **arguments):
+    # Never operate on another connected app if it happens to be selected.
+    if name in targeted:
+        arguments.setdefault("app", bundle)
     return Result(rpc("tools/call", {"name": name, "arguments": arguments}))
 
 def check(name, passed, detail=""):
@@ -165,11 +168,12 @@ check("initialize: tools capability and instructions",
       "tools" in init["capabilities"] and "get_screen" in init.get("instructions", ""), json.dumps(init)[:400])
 tools = rpc("tools/list")["result"]["tools"]
 names = {tool["name"] for tool in tools}
+targeted = {tool["name"] for tool in tools if "app" in tool["inputSchema"].get("properties", {})}
 check("tools/list has the reading and the changing tools",
       {"list_apps", "get_screen", "get_view", "find_views", "get_selection", "screenshot",
        "set_property", "set_constraint", "navigate", "set_language", "audit_screen", "make_check", "verify_fix",
        "snapshot_screen", "diff_screen", "wait_for_view", "record_layout", "smart_screenshot",
-       "test_localizations", "explain_layout", "diagnose_tap", "get_edit_history", "undo_changes",
+       "test_localizations", "run_ui_matrix", "device_control", "explain_layout", "diagnose_tap", "get_edit_history", "undo_changes",
        "redo_changes", "prepare_source_change", "apply_source_change"} <= names, str(sorted(names)))
 check("every tool has a description and an object schema",
       all(tool["description"] and tool["inputSchema"]["type"] == "object" for tool in tools))
@@ -183,9 +187,14 @@ check("list_apps: this Voly sees only the simulator it was confined to",
       len(simulators) == 1 and udid in simulators[0], overview)
 
 launch("localize")
-listed = wait_for(lambda: (lambda r: r if bundle in r.text and "Inspectable apps:" in r.text else None)(call("list_apps")), 40)
+listed = wait_for(lambda: (lambda r: r if "bundle=" + bundle + " " in r.text and "Inspectable apps:" in r.text else None)(call("list_apps")), 40)
 check("list_apps: the launched app is inspectable", bool(listed), call("list_apps").text)
-check("list_apps: an app with the current agent is not marked as outdated", "older Voly agent" not in call("list_apps").text)
+if not listed:
+    server.stdin.close()
+    server.wait(timeout=15)
+    sys.exit(1)
+check("list_apps: an app with the current agent is not marked as outdated",
+      all("older Voly agent" not in line for line in listed.text.splitlines() if "bundle=" + bundle in line))
 
 screen = call("get_screen")
 check("get_screen: header names app, size and top view controller",
@@ -313,6 +322,37 @@ sweep = call("test_localizations", languages=["fr"], rtl=True, screenshots=True)
 check("language checks restore settings and include optional previews", sweep.data.get("restored") and
       len(sweep.images) == 1 and sweep.data["results"][0]["direction"] == "RTL", sweep.text)
 check("original language restored on screen", "Welcome" in call("find_views", accessibility_id="loc.greeting").text)
+
+# Verify UI traits observed inside the injected sample, including recovery to
+# the original display and language after the final variant.
+saved = {"checks":[{"id":"loc.greeting","rule":"exists"}]}
+original = call("run_ui_matrix", config=saved)
+matrix = call("run_ui_matrix", languages=["en","fr"], appearances=["light","dark"],
+              sizes=["large","xxxl"], config=saved)
+rows = matrix.data.get("results", [])
+check("run_ui_matrix: verify a saved check across language, appearance and Dynamic Type",
+      matrix.data.get("restored") and len(rows) == 8 and
+      {(row["language"], row["appearance"], row["size"]) for row in rows} ==
+      {(lang, theme, size) for lang in ("en","fr") for theme in ("light","dark") for size in ("L","XXXL")} and
+      all(row["audit"]["passed"] == 1 for row in rows), matrix.text)
+restored = call("run_ui_matrix", config=saved)
+def traits(result):
+    return [(row["appearance"], row["size"]) for row in result.data.get("results", [])]
+check("run_ui_matrix: app returns to original display and language",
+      traits(original) and traits(original) == traits(restored) and
+      "Welcome" in call("find_views", accessibility_id="loc.greeting").text, restored.text)
+matrix_config = os.path.join(work, "matrix-checks.json")
+with open(matrix_config, "w") as output:
+    json.dump(saved, output)
+checked = subprocess.run([cli, "matrix", "--app", bundle, "--config", matrix_config,
+                          "--languages", "fr", "--format", "json"], capture_output=True, text=True, timeout=45)
+cli_matrix = json.loads(checked.stdout) if checked.returncode == 0 else {}
+check("volyctl matrix: saved checks via Voly.app",
+      cli_matrix.get("restored") and [r["audit"]["passed"] for r in cli_matrix["results"]] == [1],
+      checked.stderr or checked.stdout)
+denied = call("device_control", action="location", latitude=91, longitude=42)
+check("device_control: invalid coordinates rejected without changing location",
+      denied.is_error and "latitude" in denied.text, denied.text)
 
 popped = call("navigate", action="pop")
 check("navigate: refuses with the reason when there is nothing to pop", popped.is_error and "root" in popped.text, popped.text)

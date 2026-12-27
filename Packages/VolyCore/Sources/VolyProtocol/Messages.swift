@@ -145,6 +145,17 @@ public struct UserDefaultsSetRequest: Codable, Sendable {
     }
 }
 
+/// A version-tolerant envelope for optional, simulator-only diagnostics.
+/// The payload is one bounded JSON object. The app never sends transport credentials.
+public struct DebugAction: Codable, Sendable {
+    public let name: String
+    public let payload: String
+    public init(name: String, payload: String) {
+        self.name = name
+        self.payload = payload
+    }
+}
+
 public enum Command: Codable, Sendable {
     case handshake(HandshakeRequest)
     case getHierarchy
@@ -187,6 +198,7 @@ public enum Command: Codable, Sendable {
     case describeScreen(ScreenDescriptionRequest)
     /// iOS only. Sample UIKit hit tests without delivering touches.
     case diagnoseTap(objectID: ObjectID)
+    case debugAction(DebugAction)
 }
 
 public enum Response: Codable, Sendable {
@@ -210,6 +222,7 @@ public enum Response: Codable, Sendable {
     case navigationResult(NavigationResult)
     case screenDescription(ScreenDescription)
     case tapDiagnosis(TapDiagnosis)
+    case debugResult(DebugAction)
     case ack
     case pong
     case error(InspectorError)

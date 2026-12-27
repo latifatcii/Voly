@@ -106,6 +106,15 @@ final class Dispatcher {
                 return Json.enumCase("handshakeAccepted", handshake());
             case "ping":
                 return Json.enumCase("pong");
+            case "debugAction": {
+                JSONObject action = required(arguments);
+                String request = action.optString("name", "");
+                String payload = action.optString("payload", "{}");
+                JSONObject answer = DebugNetwork.action(request, payload);
+                JSONObject envelope = Json.put(Json.object(), "name", request);
+                Json.put(envelope, "payload", answer.toString());
+                return Json.enumCase("debugResult", envelope);
+            }
 
             // The view tree
             case "getHierarchy":

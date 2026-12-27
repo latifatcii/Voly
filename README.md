@@ -6,6 +6,7 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
 | --- | --- |
 | ![The inspector's view tree with a selected label](assets/inspector-tree.png) | ![Frame, bounds and constraints of the selected view](assets/inspector-layout.png) |
 
+- Inspect [HTTP requests and startup traffic](DIAGNOSTICS.md), simulate failures and verify the resulting UI
 - Scan for layout issues, try a fix and [save a regression check](AUDITS.md) for the inspector, MCP or CI
 - Review and undo live edits made by you or an agent, then apply supported source changes after reviewing the diff
 - Compare layouts, record motion, test translations and export measurable screenshots from **Inspection Lab**
@@ -24,7 +25,7 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
 
 1. Download `Voly-<version>.dmg` from [Releases](https://github.com/latifatcii/Voly/releases).
 2. Open it and drag **Voly** into **Applications**.
-3. Open Voly. The 2.0.0 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
+3. Open Voly. The 2.1.0 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
 
 Requirements: macOS 14 or later, and Xcode with at least one iOS Simulator runtime. Runtime integration is verified on Xcode 26.2 with the iOS 18.3 and 26.2 simulator runtimes and on Xcode 27.2 with the iOS 27.2 runtime; on a runtime it can't work with, Voly says so instead of guessing. Simulators are shown by Simulator.app through Xcode 26 and by Device Hub from Xcode 27; Voly works next to either.
 
@@ -90,6 +91,16 @@ Open the flask tab to take a baseline and compare it after an edit, relaunch or 
 - **Language checks** tests up to 24 language and device pairs. Select additional running processes explicitly. Voly tries to restore the previous language and direction, including after a failed scan. A disconnected app may require manual restoration. Activity recreation can change navigation. Review partial results and unmasked thumbnails locally.
 - **Measurable screenshot** exports a standalone HTML file with baked-in masks and view geometry. Select two views offline to see sizes, gaps and edge offsets. Detected text is masked by default. Add IDs for other sensitive regions and review the pixels before sharing. Images, custom drawing and text outside reported frames can remain visible.
 - **User Defaults** has a searchable key list and explicit value types. The default string type keeps leading zeroes. Android may enforce an existing preference’s stored type.
+
+### Network and Diagnostics Studio
+
+Open **Network** or use **⌘K** to find a panel. For launch traffic, select the running debug app and choose **Capture launch**. This restarts the app. Voly loads its own agent on the simulator or emulator without adding dependencies to the target project. On Android, ordinary late attachment can only show calls made after attachment. On iOS, the network observer starts before the UIKit inspector.
+
+| Requests | Latency and repeated routes | Simulated responses |
+| --- | --- | --- |
+| ![Requests and response structure](assets/inspector-network.png) | ![Duration distribution](assets/inspector-insights.png) | ![Exact response rule and UI scenario](assets/inspector-simulation.png) |
+
+These previews use example data. See [the diagnostics guide](DIAGNOSTICS.md) for supported transports, capture limits, JSON keys, optional agent access, and the independent regression fixtures. [Inspection Lab and device controls](AUDITS.md) cover UI variants, saved checks, GPX and recording.
 
 ## Android emulators
 
@@ -175,8 +186,15 @@ UINavigationTransitionView #9 › UIViewControllerWrapperView #10 › UIView #11
 | `test_localizations` | Audit selected languages and optionally test other devices using exact handles in `additional_apps` |
 | `get_edit_history`, `undo_changes`, `redo_changes` | Review reversible edits and replay by `edit_id` |
 | `prepare_source_change`, `apply_source_change` | Produce a fix summary and request a local approval for a supported source change |
+| `diagnostics_status` | Check scopes and see recent tool names and timestamps |
+| `run_ui_matrix`, `device_control` | Check up to 24 conditions and manage supported simulator settings |
+| `capture_launch`, `trace_read`, `wait_for_request`, `trace_pause`, `trace_clear` | Inspect app HTTP activity and control capture |
+| `mock_set`, `mock_clear`, `throttle`, `run_scenario` | Simulate a response, latency or offline behavior and verify the UI |
+| `response_contract`, `performance_sample`, `app_console` | Check a JSON structure, inspect the process and filter its recent logs |
+| `design_diff`, `create_issue_report` | Compare reference pixels and generate masked HTML |
+| `saved_links`, `save_link` | Manage session favorites for the selected app |
 
-All 32 tools are listed through MCP. Reports retain readable text and expose structured results in `structuredContent`. For ambiguous app names, bundle IDs and process IDs, pass the exact `handle` from `list_apps` as `app`. Use `set_user_default` with an explicit `null` to delete a key. Omitting the value is an error.
+All 51 tools are listed through MCP. Reports retain readable text and expose structured results in `structuredContent`. For ambiguous app names, bundle IDs and process IDs, pass the exact `handle` from `list_apps` as `app`. Use `set_user_default` with an explicit `null` to delete a key. Omitting the value is an error.
 
 
 - **Local only.** The agent starts `Voly --mcp`, which talks to the running Voly over a socket in `~/Library/Developer/Voly/` that only your user can open. Nothing listens on the network.
@@ -202,7 +220,7 @@ app starts with the agent ◀── loopback WebSocket + token ──▶ Voly.ap
 - The agent listens on `127.0.0.1` only and requires a per-process token before accepting any command.
 - Jump to Source resolves addresses through LLDB's line tables on the binary on disk. It never attaches to your app.
 
-On Android there is nothing to hook: an agent can be attached to a process that is already running.
+On Android, Voly can attach to a running debug app. Capture launch uses Android’s startup agent option on emulators and checks that the new process has connected.
 
 ```
 Voly.app ── adb push / run-as ──▶ agent files in the app's own code cache
@@ -329,7 +347,7 @@ scripts/package-release.sh
 
 # Distribution build using a local Developer ID Application identity
 # Optionally export VOLY_NOTARY_PROFILE with a stored notarytool profile
-VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.0.0
+VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.1.0
 ```
 
 ```

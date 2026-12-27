@@ -92,6 +92,9 @@ final class VolySimulatorManager {
         } else {
             policy = InjectionPolicy()
         }
+        #if DEBUG
+        if !ScriptedRun.testApps.isEmpty { policy.allowedBundleIDs = ScriptedRun.testApps.sorted() }
+        #endif
     }
 
     #if DEBUG
@@ -379,13 +382,14 @@ final class VolySimulatorManager {
 
     /// Terminate and relaunch one app with the agent. Only ever called from
     /// a user action that says so — this ends that app's debug session.
-    func relaunch(bundleIdentifier: String, on udid: String) async throws {
+    func relaunch(bundleIdentifier: String, on udid: String, arguments: [String] = []) async throws {
         let runtime = try stageRuntime()
         log.notice("user-requested relaunch of \(bundleIdentifier, privacy: .public) on \(udid, privacy: .public)")
         _ = try await launcher.launch(
             deviceUDID: udid,
             bundleIdentifier: bundleIdentifier,
-            dylibPath: URL(fileURLWithPath: runtime.agentPath)
+            dylibPath: URL(fileURLWithPath: runtime.agentPath),
+            arguments: arguments
         )
     }
 }

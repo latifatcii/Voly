@@ -209,6 +209,24 @@ public final class CommandDispatcher {
         case .navigate(let action):
             return .navigationResult(navigation.perform(action))
 
+        case .debugAction(let action):
+            #if targetEnvironment(simulator)
+            guard injectionMode == .injected else { return .error(.unauthorized) }
+            let payload: String
+            if action.name == "telemetry" {
+                payload = VolyTelemetry.shared.sample()
+            } else if !AgentGate.networkInjectionEnabled {
+                payload = #"{"error":"Network debugging was disabled for this launch."}"#
+            } else {
+                payload = await Task.detached {
+                    NetworkInspector.shared.handle(action.name, action.payload)
+                }.value
+            }
+            return .debugResult(DebugAction(name: action.name, payload: payload))
+            #else
+            return .error(.unauthorized)
+            #endif
+
         case .diagnoseTap(let id):
             return .tapDiagnosis(try pick.diagnoseTap(id))
 

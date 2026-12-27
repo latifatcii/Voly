@@ -7,6 +7,7 @@ import VolyProtocol
 
 @Observable @MainActor
 final class LabPanelState {
+    var lastPlan: [String: JSONValue] = [:]
     var snapshot: String?
     var baseline = ""
     var busy: String?
@@ -31,6 +32,12 @@ struct InspectionLabPanel: View {
     @State private var languages = Set<String>()
     @State private var extraApps = Set<String>()
     @State private var rtl = false
+    @State private var allLanguages = false
+    @State private var sizes = Set<String>()
+    @State private var themes = false
+    @State private var contrast = false
+    @State private var applyChecks = true
+    @State private var previews = false
     @State private var extraMasks = ""
 
     private var selected: JSONValue? {
@@ -62,6 +69,13 @@ struct InspectionLabPanel: View {
         .font(VolyTheme.small)
         .controlSize(.small)
         .buttonStyle(VolyTextButtonStyle())
+        .onChange(of: session.state.activePeerID) {
+            allLanguages = false
+            languages.removeAll()
+            extraApps.removeAll()
+            rtl = false
+            previews = false
+        }
         .onAppear {
             if model.owner != session.state.activePeerID { model.resetResult() }
         }
@@ -103,42 +117,139 @@ struct InspectionLabPanel: View {
         }
     }
 
+    private var savedChecks: JSONValue? {
+        guard let bundle = session.state.agent?.bundleIdentifier else { return nil }
+        let key = "voly.audit." + (session.isActiveAgentAndroid ? "android." : "ios.") + bundle
+        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
+        return try? JSONValue.parse(data)
+    }
+
     private var translations: some View {
-        VolySection("Language checks") {
-            VStack(alignment: .leading, spacing: 8) {
-                let options = session.state.localization?.available ?? []
-                let others = session.connections.peers.filter { $0.id != session.state.activePeerID }
+        let options = session.state.localization?.available ?? []
+        let others = session.connections.peers.filter { $0.id != session.state.activePeerID }
+        let supportsContrast = !session.isActiveAgentAndroid && !others.contains { extraApps.contains($0.id) && $0.androidSerial != nil }
+        let languageCount = allLanguages ? options.count : max(1, languages.count)
+        let count = languageCount * max(1, sizes.count) * (themes ? 2 : 1)
+            * (contrast && supportsContrast ? 2 : 1) * (extraApps.count + 1)
+        let config = savedChecks
+        return VolySection("UI test matrix", accessory: {
+            VolyChip(text: "\(count) / 24 variants", color: count > 24 ? VolyTheme.warning : VolyTheme.selection)
+        }) {
+            VStack(alignment: .leading, spacing: 9) {
                 if !others.isEmpty {
-                    Menu("Include other running apps (\(extraApps.count) selected)") {
-                        ForEach(others, id: \.id) { peer in
-                            Toggle("\(peer.displayName) · \(peer.id)", isOn: Binding(get: { extraApps.contains(peer.id) }, set: { on in
-                                if on { extraApps.insert(peer.id) } else { extraApps.remove(peer.id) }
-                            }))
-                        }
+                    Menu(extraApps.isEmpty ? "Only this app" : "\(extraApps.count) additional apps") {
                         Button("Only this app") { extraApps.removeAll() }
+                        ForEach(others, id: \.id) { peer in
+                            Toggle("\(peer.displayName) · \(peer.id)", isOn: member(peer.id, in: $extraApps))
+                                .disabled(!extraApps.contains(peer.id) && extraApps.count >= 5)
+                        }
                     }
                 }
                 HStack {
-                    Menu(languages.isEmpty ? "All languages (\(options.count))" : "\(languages.count) languages") {
-                        Button("All languages") { languages.removeAll() }
+                    Menu(allLanguages ? "All languages (\(options.count))" : languages.isEmpty ? "Current language" : languages.sorted().joined(separator: ", ")) {
+                        Button("Current language") { allLanguages = false; languages.removeAll() }
+                        Button("All languages (\(options.count))") { allLanguages = true; languages.removeAll() }
+                        Divider()
                         ForEach(options, id: \.code) { entry in
-                            Toggle(entry.displayName, isOn: Binding(get: { languages.contains(entry.code) }, set: { on in
-                                if on { languages.insert(entry.code) } else { languages.remove(entry.code) }
-                            }))
+                            Toggle(entry.displayName, isOn: member(entry.code, in: $languages, singleLanguage: true))
                         }
-                    }
+                    }.disabled(options.isEmpty)
                     Toggle("Force RTL", isOn: $rtl)
-                    Button("Run checks") {
-                        var args: [String: JSONValue] = ["rtl": .bool(rtl), "screenshots": true]
-                        if !languages.isEmpty { args["languages"] = .array(languages.sorted().map(JSONValue.string)) }
-                        if !extraApps.isEmpty { args["additional_apps"] = .array(extraApps.sorted().map(JSONValue.string)) }
-                        run("test_localizations", "Testing and restoring languages…", args)
-                    }.disabled(options.isEmpty || (languages.isEmpty ? options.count : languages.count) > 24)
                 }
-                Text("Tests up to 24 language and device pairs with unmasked previews, then restores the original settings. Android may recreate the screen.")
-                    .foregroundStyle(VolyTheme.dim)
+                Menu(sizes.isEmpty ? "Current text size" : "Text sizes · \(sizes.count)") {
+                    Button("Current text size") { sizes.removeAll() }
+                    Button("Default + extra large + accessibility") { sizes = ["large", "xxxl", "accessibility-large"] }
+                    Divider()
+                    ForEach(DevicePresets.textSizes, id: \.self) { size in
+                        Toggle(DevicePresets.textSizeLabel(size, android: session.isActiveAgentAndroid), isOn: member(size, in: $sizes))
+                    }
+                }
+                HStack {
+                    Toggle("Light + dark", isOn: $themes)
+                    if supportsContrast { Toggle("Normal + high contrast", isOn: $contrast) }
+                }
+                Divider()
+                if let config {
+                    let total = config["checks"]?.arrayValue?.count ?? 0
+                    Toggle(total > 0 ? "Apply saved checks (\(total))" : "Apply saved audit settings", isOn: $applyChecks)
+                }
+                HStack {
+                    Toggle("Unmasked previews", isOn: $previews)
+                    Spacer()
+                    Button("Run matrix") {
+                        var args: [String: JSONValue] = ["rtl": .bool(rtl), "screenshots": .bool(previews)]
+                        if applyChecks { args["config"] = config }
+                        if themes { args["appearances"] = ["light", "dark"] }
+                        if contrast && supportsContrast { args["contrast"] = ["normal", "high"] }
+                        if !sizes.isEmpty {
+                            args["sizes"] = .array(DevicePresets.textSizes.filter { sizes.contains($0) }.map(JSONValue.string))
+                        }
+                        if allLanguages || !languages.isEmpty {
+                            let codes = allLanguages ? options.map(\.code) : languages.sorted()
+                            args["languages"] = .array(codes.map(JSONValue.string))
+                        }
+                        if !extraApps.isEmpty { args["additional_apps"] = .array(extraApps.sorted().map(JSONValue.string)) }
+                        run("run_ui_matrix", "Testing \(count) variants and restoring settings…", args)
+                    }.disabled(!(1...24).contains(count))
+                }
+                Text(count > 24 ? "Select fewer combinations to stay within 24 variants." :
+                     "Display changes affect the whole device during the test. Voly restores settings when finished. Android may recreate the screen.")
+                    .foregroundStyle(count > 24 ? VolyTheme.warning : VolyTheme.dim)
             }.volyCard()
         }
+    }
+
+    private func member(_ key: String, in values: Binding<Set<String>>, singleLanguage: Bool = false) -> Binding<Bool> {
+        Binding(get: { values.wrappedValue.contains(key) }, set: { enabled in
+            if singleLanguage { allLanguages = false }
+            if enabled { values.wrappedValue.insert(key) } else { values.wrappedValue.remove(key) }
+        })
+    }
+
+    private func matrixResults(_ rows: [JSONValue], _ result: MCPToolResult) -> some View {
+        let images = result.content.compactMap { entry -> NSImage? in
+            guard case .image(let base64, _) = entry, let data = Data(base64Encoded: base64) else { return nil }
+            return NSImage(data: data)
+        }
+        return ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: 10) {
+                ForEach(rows.indices, id: \.self) { i in
+                    let row = rows[i]
+                    let failed = row["audit"]?["violations"]?.intValue ?? 0
+                    let partial = row["partial"]?.boolValue == true
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let n = row["imageIndex"]?.intValue, images.indices.contains(Int(n)) {
+                            Image(nsImage: images[Int(n)]).resizable().scaledToFit()
+                                .frame(width: 164, height: 190).accessibilityLabel("App preview \(i + 1)")
+                        }
+                        Text(row["label"]?.stringValue ?? "").font(VolyTheme.small).fixedSize(horizontal: false, vertical: true)
+                        VolyChip(text: failed > 0 ? "\(failed) failed" : partial ? "Partial" : "Complete",
+                                 color: failed > 0 ? VolyTheme.danger : partial ? VolyTheme.warning : VolyTheme.ok)
+                        Text(row["audit"]?["summary"]?.stringValue ?? "").foregroundStyle(VolyTheme.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if row["app"]?.stringValue == session.state.activePeerID {
+                            HStack {
+                                Button("Rerun") { replay(row, report: false) }
+                                Button("Report") { replay(row, report: true) }
+                                    .help("Rerun this variant with a masked screenshot before restoring settings")
+                            }.buttonStyle(VolyTextButtonStyle()).disabled(model.busy != nil)
+                        }
+                    }
+                    .frame(width: 164, alignment: .leading)
+                    .padding(8).background(VolyTheme.field, in: RoundedRectangle(cornerRadius: 7))
+                }
+            }.padding(.bottom, 4)
+        }
+    }
+
+    private func replay(_ row: JSONValue, report: Bool) {
+        var args = model.lastPlan.filter { ["config", "rtl"].contains($0.key) }
+        if model.lastPlan["languages"] != nil, let language = row["language"] { args["languages"] = [language] }
+        for (name, array) in [("appearance", "appearances"), ("size", "sizes"), ("contrast", "contrast")] {
+            if let value = row["requested"]?[name] { args[array] = [value] }
+        }
+        args["issue_report"] = .bool(report)
+        run("run_ui_matrix", "Rechecking the selected condition…", args)
     }
 
     private var export: some View {
@@ -176,20 +287,7 @@ struct InspectionLabPanel: View {
                     timeline(samples)
                 }
                 if let rows = result.structuredContent?["results"]?.arrayValue {
-                    let images = result.content.compactMap { entry -> NSImage? in
-                        guard case .image(let base64, _) = entry, let data = Data(base64Encoded: base64) else { return nil }
-                        return NSImage(data: data)
-                    }
-                    ScrollView(.horizontal) {
-                        HStack {
-                            ForEach(images.indices, id: \.self) { i in
-                                VStack {
-                                    Image(nsImage: images[i]).resizable().scaledToFit().frame(height: 190)
-                                    if i < rows.count { Text([rows[i]["device"]?.stringValue, rows[i]["language"]?.stringValue].compactMap { $0 }.joined(separator: " · ")) }
-                                }
-                            }
-                        }
-                    }
+                    matrixResults(rows, result)
                 }
                 HStack {
                     if let html = result.structuredContent?["html"]?.stringValue {
@@ -235,6 +333,7 @@ struct InspectionLabPanel: View {
 
     private func run(_ tool: String, _ title: String, _ args: [String: JSONValue] = [:]) {
         guard let peer = session.state.activePeerID, model.busy == nil else { return }
+        if tool == "run_ui_matrix" { model.lastPlan = args }
         model.busy = title
         model.owner = peer
         model.resetResult()

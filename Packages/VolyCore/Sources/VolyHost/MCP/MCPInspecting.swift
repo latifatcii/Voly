@@ -93,6 +93,12 @@ public enum MCPAccess: Sendable, Equatable {
 /// top of its inspector session; faked in tests.
 public protocol MCPInspecting: Sendable {
     var access: MCPAccess { get async }
+    var allowsReports: Bool { get async }
+    var allowsPerformance: Bool { get async }
+    var allowsConsole: Bool { get async }
+    var allowsNetworkChanges: Bool { get async }
+    var allowsNetworkRead: Bool { get async }
+    var allowsDeviceControls: Bool { get async }
     var temporaryWriteTarget: String? { get async }
     var showsPreferenceValues: Bool { get async }
     /// The apps known right now, without looking for new ones.
@@ -112,6 +118,9 @@ public protocol MCPInspecting: Sendable {
     func relaunch(bundleIdentifier: String, simulatorUDID: String) async throws
     /// A tool was called — for the "an agent is looking" indicator.
     func noteToolCall(_ name: String) async
+    func diagnosticHistory() async -> [JSONValue]
+    func launch(_ app: MCPApp, arguments: [String]) async throws
+    func captureLaunch(_ app: MCPApp) async throws
     /// Only a front end that can show the user the exact proposed change may approve it.
     func confirmSourcePatch(_ patch: LiveSourcePatch) async throws
     /// PNG of the whole display an app is shown on, for the platforms Voly
@@ -121,6 +130,19 @@ public protocol MCPInspecting: Sendable {
 }
 
 public extension MCPInspecting {
+    func diagnosticHistory() async -> [JSONValue] { [] }
+    func launch(_ app: MCPApp, arguments: [String]) async throws {
+        throw InspectorError.unavailable("Launch arguments require Voly.")
+    }
+    func captureLaunch(_ app: MCPApp) async throws {
+        throw InspectorError.unavailable("Launch capture requires the Voly app.")
+    }
+    var allowsReports: Bool { get async { false } }
+    var allowsPerformance: Bool { get async { false } }
+    var allowsConsole: Bool { get async { false } }
+    var allowsNetworkChanges: Bool { get async { false } }
+    var allowsNetworkRead: Bool { get async { false } }
+    var allowsDeviceControls: Bool { get async { false } }
     func confirmSourcePatch(_ patch: LiveSourcePatch) async throws {
         throw InspectorError.unavailable("Open Voly.app to review and approve this source change.")
     }

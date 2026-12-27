@@ -83,12 +83,16 @@ cp "$WORK/dex/classes.dex" "$OUT/voly-agent.dex"
 
 if [ "$JAVA_ONLY" = 0 ]; then
   echo "Compiling the loader (C)…"
+  # The NDK supplies JNI but not the portable JVMTI declarations. Copy
+  # just jvmti.h so that its #include "jni.h" resolves to Android's JNI.
+  JDK="$(javac -J-XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.home = //p' | head -1)"
+  cp "$JDK/include/jvmti.h" "$WORK/"
   for PAIR in arm64-v8a:aarch64-linux-android x86_64:x86_64-linux-android \
               armeabi-v7a:armv7a-linux-androideabi x86:i686-linux-android; do
     ABI="${PAIR%%:*}"
     TRIPLE="${PAIR##*:}"
     "$TOOLCHAIN/bin/clang" --target="$TRIPLE$MIN_API" -shared -fPIC -O2 -Wall -Wextra -Werror \
-      -fvisibility=hidden -Wl,-z,max-page-size=16384 -Wl,--build-id=none \
+      -I"$WORK" -fvisibility=hidden -Wl,-z,max-page-size=16384 -Wl,--build-id=none \
       -o "$OUT/voly-agent-$ABI.elf" "$HERE/src/main/cpp/voly_jvmti_agent.c" -llog
     "$TOOLCHAIN/bin/llvm-strip" --strip-unneeded "$OUT/voly-agent-$ABI.elf"
   done

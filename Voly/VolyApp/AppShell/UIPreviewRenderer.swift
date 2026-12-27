@@ -16,6 +16,8 @@ import VolyProtocol
 /// the preview session never discovers or connects to anything.
 @MainActor
 enum UIPreviewRenderer {
+    static var variant: String?
+    static var active: Bool { ProcessInfo.processInfo.environment["VOLY_UI_PREVIEW"] != nil }
     private static let size = CGSize(width: 440, height: 720)
 
     static func run(outputDirectory: URL) async {
@@ -25,6 +27,11 @@ enum UIPreviewRenderer {
         for tab in DetailTab.allCases {
             await render(connected, tab: tab, to: outputDirectory.appendingPathComponent("\(tab.rawValue).png"))
         }
+        for (tab, name) in [(DetailTab.network, "insights"), (.network, "simulation"), (.studio, "agents"), (.studio, "report")] {
+            variant = name
+            await render(connected, tab: tab, to: outputDirectory.appendingPathComponent("\(name).png"))
+        }
+        variant = nil
         let agentAtWork = makeSession(connected: true)
         agentAtWork.agentAccess.setPreview(lastToolCall: "get_screen")
         await render(agentAtWork, tab: .hierarchy, to: outputDirectory.appendingPathComponent("agent-active.png"))

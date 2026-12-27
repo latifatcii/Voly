@@ -24,13 +24,14 @@ public struct SimctlLauncher {
     public func launch(deviceUDID: String,
                        bundleIdentifier: String,
                        dylibPath: URL,
-                       additionalEnvironment: [String: String] = [:]) async throws -> LaunchResult {
+                       additionalEnvironment: [String: String] = [:],
+                       arguments: [String] = []) async throws -> LaunchResult {
         var env = additionalEnvironment
         env["SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"] = dylibPath.path
         let args = [
             "simctl", "launch", "--terminate-running-process",
             deviceUDID, bundleIdentifier,
-        ]
+        ] + arguments
         let result = try await shell.run(executable: xcrunURL, arguments: args, environment: env)
         let stdout = String(data: result.stdout, encoding: .utf8) ?? ""
         let stderr = String(data: result.stderr, encoding: .utf8) ?? ""

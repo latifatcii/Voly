@@ -9,7 +9,10 @@ public actor InspectionLab {
     private var snapshots: [(key: String, value: ScreenBaseline)] = []
     private var testing = Set<String>()
 
-    public init() {}
+    nonisolated let deviceRunner: LabDevice.Run
+
+    public init() { deviceRunner = LabDevice.execute }
+    init(deviceRunner: @escaping LabDevice.Run) { self.deviceRunner = deviceRunner }
 
     func save(_ screen: ScreenBaseline) -> String {
         let key = UUID().uuidString
@@ -166,8 +169,10 @@ extension MCPToolbox {
                 description: "Temporarily switch languages and audit the screen, then restore language and direction. Android recreates activities. Includes optional thumbnails.",
                 inputSchema: schema([app, ("languages", ["type":"array","items":["type":"string"],"description":"Up to 24 shipped language codes. Default all (max 24)."]),
                                      ("additional_apps", ["type":"array","items":["type":"string"],"maxItems":5,"description":"Exact additional process handles from list_apps. Full write access required. At most 24 language/device pairs per run."]),
+                                     ("config", matrixConfigSchema),
                                      ("rtl", boolean("Force RTL in every language. Default follows language.")),
                                      ("screenshots", boolean("Include unmasked app thumbnails. Default false."))]), changesApp: true),
+        matrixTool, deviceTool,
         MCPTool(name: "smart_screenshot", title: "Export a measurable screenshot",
                 description: "Return standalone HTML in structuredContent.html. Open locally to measure frames and inspect styles. Mask text by default. Review pixels before sharing.",
                 inputSchema: schema([app, ("view", integer("Optional selected subtree. Default app.")),
@@ -189,6 +194,8 @@ extension MCPToolbox {
             return baseline.diff(to: ScreenBaseline(current, app: app))
         case "wait_for_view": return try await waitForView(arguments, app)
         case "test_localizations": return try await testLocalizations(arguments, app)
+        case "run_ui_matrix": return try await testLocalizations(arguments, app, matrix: true)
+        case "device_control": return try await controlDevice(arguments, app)
         case "smart_screenshot": return try await smartScreenshot(arguments, app)
         case "explain_layout", "record_layout":
             guard let id = try arguments.viewID("view") else { throw ToolError("Specify view from get_screen.") }

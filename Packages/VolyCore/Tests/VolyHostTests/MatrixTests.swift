@@ -1,0 +1,383 @@
+import XCTest
+import VolyModels
+import VolyProtocol
+@testable import VolyHost
+
+private actor MatrixInspector: MCPInspecting {
+    let app: MCPApp
+    let access: MCPAccess
+    let allowsDeviceControls: Bool
+    var temporaryWriteTarget: String? { app.id }
+    var commands: [[String]] = []
+    var launchArguments: [String] = []
+    var language: String? = "en"
+    var direction: LayoutDirectionMode = .leftToRight
+    var display = ["appearance": "light", "content_size": "large", "increase_contrast": "disabled"]
+    var night = "auto"
+    var scale = "null"
+    var reads = 0
+    var failOnSecondRead = false
+    var followsAppearance = true
+    var status = ""
+
+    init(android: Bool = false, device: String? = nil, controls: Bool = true, access: MCPAccess = .full) {
+        self.access = access
+        allowsDeviceControls = controls
+        app = MCPApp(id: "peer", name: "Storefront", bundleIdentifier: "com.example.Storefront", pid: 1,
+                     simulatorUDID: device ?? (android ? "emulator-5554" : "88888888-1111-2222-3333-444444444444"),
+                     simulatorName: "Test & Device", isShownInVoly: true, platform: android ? .android : .iOS)
+    }
+
+    nonisolated func toolbox() -> MCPToolbox {
+        MCPToolbox(inspector: self, lab: InspectionLab { _, args, _ in try await self.execute(args) })
+    }
+
+    func execute(_ args: [String]) throws -> String {
+        commands.append(args)
+        if args[0] == "simctl" {
+            if args[1] == "push" {
+                let data = try Data(contentsOf: URL(fileURLWithPath: args[4]))
+                status = try JSONValue.parse(data)["aps"]?["alert"]?.stringValue ?? ""
+            }
+            guard args[1] == "ui" else { return "" }
+            if args.count == 5 { display[args[3]] = args[4] }
+            return display[args[3]] ?? "unsupported"
+        }
+        let command = Array(args.dropFirst(2))
+        if command.starts(with: ["shell", "cmd", "uimode", "night"]) {
+            if command.count == 5 { night = command[4] }
+            return "Night mode: " + night
+        }
+        if command.starts(with: ["shell", "settings"]) {
+            if command[2] == "delete" { scale = "null" }
+            if command[2] == "put" { scale = command[5] }
+            return scale
+        }
+        if command.first == "pull" { try Data("mp4".utf8).write(to: URL(fileURLWithPath: command[2])) }
+        return ""
+    }
+
+    func mode(fail: Bool = false, appearance: Bool = true) {
+        failOnSecondRead = fail
+        followsAppearance = appearance
+    }
+
+    func apps() async -> [MCPApp] { [app] }
+    func overview() async -> MCPOverview { .init(simulators: [], apps: [app]) }
+    func selection() async -> (appID: String, viewID: ObjectID)? { nil }
+    func select(view: ObjectID, in appID: String) async throws {}
+    func appDidChange(_ appID: String) async {}
+    func relaunch(bundleIdentifier: String, simulatorUDID: String) async throws {}
+    func launch(_ app: MCPApp, arguments: [String]) async throws { launchArguments = arguments }
+    func noteToolCall(_ name: String) async {}
+
+    func send(_ command: Command, to appID: String) async throws -> Response {
+        switch command {
+        case .describeScreen:
+            reads += 1
+            if reads == 2 && failOnSecondRead { throw InspectorError.unavailable("fixture screen lost") }
+            let sample = InspectorSample().screen
+            let android = app.platform == .android
+            let theme = android ? (night == "yes" ? "dark" : "light") : (display["appearance"] ?? "")
+            let category = display["content_size"] == "large" ? "L" : "XXXL"
+            let screen = ScreenDescription(appName: sample.appName, bundleIdentifier: sample.bundleIdentifier,
+                screenSize: sample.screenSize, scale: sample.scale, orientation: sample.orientation,
+                appearance: followsAppearance ? theme : "light", contentSizeCategory: android ? scale + "x" : category,
+                topViewController: sample.topViewController, roots: sample.roots, viewCount: 5, isTruncated: false)
+            return .screenDescription(screen)
+        case .setLocalizationOverride(let request):
+            language = request.language
+            direction = request.layoutDirectionMode
+        case .localizationState: break
+        default: throw ToolError("Unexpected command")
+        }
+        return .localization(.init(available: ["en", "fr"].map { .init(code: $0, displayName: $0, isRightToLeft: false) },
+                                  developmentLanguage: "en", systemLanguage: "en", activeOverride: language,
+                                  layoutDirectionMode: direction, isLayoutRightToLeft: direction == .rightToLeft,
+                                  interceptedLookups: [], lastRefresh: nil))
+    }
+}
+
+final class MatrixTests: XCTestCase {
+    private var checks: JSONValue { ["checks": [["id": "product_title", "rule": "noTruncation"]]] }
+
+    func testMatrixRunsSavedChecksAndRestoresLanguageDirectionAndAllThreeDisplaySettings() async throws {
+        let mock = MatrixInspector()
+        let tools = mock.toolbox()
+        let result = await tools.call("run_ui_matrix", arguments: [
+            "languages":["fr"], "rtl":true, "appearances":["light", "dark"], "sizes":["xxxl"],
+            "contrast":["high"], "config":checks
+        ])
+        let rows = try XCTUnwrap(result?.structuredContent?["results"]?.arrayValue, result?.text ?? "")
+        XCTAssertEqual(rows.compactMap { $0["appearance"]?.stringValue }, ["light","dark"])
+        XCTAssertEqual(rows.compactMap { $0["direction"]?.stringValue }, ["RTL","RTL"])
+        XCTAssertEqual(rows.compactMap { $0["audit"]?["violations"]?.intValue }, [1,1])
+        XCTAssertEqual(result?.structuredContent?["violations"], 2)
+        XCTAssertEqual(result?.structuredContent?["restored"], true)
+        let display = await mock.display, language = await mock.language, direction = await mock.direction
+        XCTAssertEqual(display, ["appearance": "light", "content_size":"large", "increase_contrast":"disabled"])
+        XCTAssertEqual(language, "en")
+        XCTAssertEqual(direction, .leftToRight)
+    }
+
+    func testLegacyLanguageCheckAlsoAcceptsSavedRulesWithoutDevicePermission() async {
+        let mock = MatrixInspector(controls: false)
+        let result = await mock.toolbox().call("test_localizations", arguments: ["languages":["fr"], "config":checks])
+        XCTAssertEqual(result?.structuredContent?["violations"], 1, result?.text ?? "")
+        let commands = await mock.commands
+        XCTAssertTrue(commands.isEmpty)
+    }
+
+    func testUnsupportedVariantsAreInconclusiveNotPassingOrFailing() async throws {
+        let mock = MatrixInspector()
+        await mock.mode(appearance: false)
+        let result = await mock.toolbox().call("run_ui_matrix", arguments: ["appearances":["dark"], "config":checks])
+        let row = try XCTUnwrap(result?.structuredContent?["results"]?.arrayValue?.first)
+        XCTAssertEqual(row["partial"], true)
+        XCTAssertEqual(row["audit"]?["skipped"], 1)
+        XCTAssertEqual(row["audit"]?["violations"], 0)
+        XCTAssertEqual(row["audit"]?["passed"], 0)
+    }
+
+    func testDeviceControlRequiresFullAccessAndDevicePermissionEvenWithTemporaryGrant() async {
+        for mock in [MatrixInspector(controls: false), MatrixInspector(access: .readOnly), MatrixInspector(access: .off)] {
+            let tools = mock.toolbox()
+            let direct = await tools.call("device_control", arguments: ["action":"size", "value":"large"])
+            let matrix = await tools.call("run_ui_matrix", arguments: ["sizes":["large"]])
+            XCTAssertEqual(direct?.isError, true)
+            XCTAssertEqual(matrix?.isError, true)
+            let commands = await mock.commands
+            XCTAssertTrue(commands.isEmpty)
+        }
+    }
+
+    func testBadInputsFailBeforeChangingTheDevice() async {
+        let mock = MatrixInspector()
+        let tools = mock.toolbox()
+        let plans: [JSONValue] = [
+            ["languages":["fr","fr"]], ["sizes":["huge"]], ["appearances":["light","sepia"]],
+            ["languages":["fr", "en"], "sizes":.array(DevicePresets.textSizes.map(JSONValue.string)), "contrast":["normal","high"]],
+            ["config":["chekcs":[]]], ["rtl":true, "languages":["invalid"]],
+            ["appearance":["light","dark"]], ["screenshots":"unmasked"]
+        ]
+        for plan in plans {
+            let result = await tools.call("run_ui_matrix", arguments: plan)
+            XCTAssertEqual(result?.isError, true, result?.text ?? "")
+        }
+        let actions: [JSONValue] = [
+            ["action":"location", "latitude":91, "longitude":30], ["action":"permission","service":"all","value":"grant"],
+            ["action":"route","points":[[42,30],[31,190]]], ["action":"status_bar","value":"all"],
+            ["action":"push","payload":["aps":[:], "Simulator Target Bundle":"other.app"]],
+            ["action":"push","payload":["aps":["alert":.string(String(repeating: "a", count: 5000))]]],
+            ["action":"launch","arguments":["--stdout=/tmp/other"]], ["action":"record","seconds":61]
+        ]
+        for action in actions {
+            let result = await tools.call("device_control", arguments: action)
+            XCTAssertEqual(result?.isError, true, result?.text ?? "")
+        }
+        let commands = await mock.commands
+        XCTAssertTrue(commands.isEmpty)
+    }
+
+    func testPhysicalDevicesAndArbitrarySerialsCannotReceiveDeviceCommands() async {
+        for mock in [MatrixInspector(device: "booted"), MatrixInspector(android: true, device: "R9ABC"),
+                     MatrixInspector(android: true, device: "emulator-5554 --all")] {
+            let result = await mock.toolbox().call("device_control", arguments: ["action":"appearance","value":"dark"])
+            XCTAssertEqual(result?.isError, true)
+            let commands = await mock.commands
+            XCTAssertTrue(commands.isEmpty)
+        }
+    }
+
+    func testScreenFailureRestoresBothAndReleasesDevice() async {
+        let mock = MatrixInspector()
+        await mock.mode(fail: true)
+        let tools = mock.toolbox()
+        let result = await tools.call("run_ui_matrix", arguments: ["appearances":["dark"], "languages":["fr"]])
+        XCTAssertEqual(result?.isError, true)
+        let display = await mock.display, language = await mock.language
+        XCTAssertEqual(display["appearance"], "light")
+        XCTAssertEqual(language, "en")
+        let next = await tools.call("device_control", arguments: ["action":"appearance", "value":"dark"])
+        XCTAssertEqual(next?.isError, false, next?.text ?? "")
+    }
+
+    func testCancellationRestoresOverridesAndRejectsConcurrentActions() async throws {
+        let mock = MatrixInspector()
+        let tools = mock.toolbox()
+        let running = Task { await tools.call("run_ui_matrix", arguments: ["appearances":["dark"], "languages":["fr"]]) }
+        for _ in 0..<50 {
+            if await mock.language == "fr" { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let concurrent = await tools.call("device_control", arguments: ["action":"appearance","value":"light"])
+        XCTAssertEqual(concurrent?.isError, true)
+        running.cancel()
+        let cancelled = await running.value
+        XCTAssertEqual(cancelled?.isError, true)
+        let display = await mock.display, language = await mock.language
+        XCTAssertEqual(display["appearance"], "light")
+        XCTAssertEqual(language, "en")
+    }
+
+    func testTransactionDoesNotOverwriteExternalChanges() async throws {
+        let mock = MatrixInspector()
+        let device = try LabDevice(app: mock.app) { _, args, _ in try await mock.execute(args) }
+        var state = DisplayTransaction(device)
+        try await state.prepare([.size])
+        try await state.apply(.size, value: "xxxl")
+        try await device.write(.size, native: "small")
+        let errors = await state.restore()
+        let current = try await device.read(.size)
+        XCTAssertEqual(errors.count, 1)
+        XCTAssertEqual(current, "small")
+    }
+
+    func testFailedSecondWriteRestoresLastKnownOrUnconfirmedChange() async throws {
+        for accepted in [true, false] {
+            let mock = MatrixInspector()
+            let device = try LabDevice(app: mock.app) { _, args, _ in
+                if args.last == "medium" {
+                    if accepted { _ = try await mock.execute(args) }
+                    throw ToolError("Write interrupted")
+                }
+                return try await mock.execute(args)
+            }
+            var state = DisplayTransaction(device)
+            try await state.prepare([.size])
+            try await state.apply(.size, value: "small")
+            do {
+                try await state.apply(.size, value: "medium")
+                XCTFail("Expected interrupted write")
+            } catch {}
+            let errors = await state.restore()
+            let current = try await device.read(.size)
+            XCTAssertTrue(errors.isEmpty)
+            XCTAssertEqual(current, "large")
+        }
+    }
+
+    func testLaunchArgumentsPreserveInjectionAndProcessArgumentBoundaries() async throws {
+        let shell = SimctlLauncherTests.RecordingShell()
+        let path = URL(fileURLWithPath: "/test/VolyAgent.dylib")
+        _ = try await SimctlLauncher(shell: shell).launch(deviceUDID: "UDID", bundleIdentifier: "com.test.App",
+                                                          dylibPath: path, arguments: ["-Example", "two words"])
+        let launch = try XCTUnwrap(shell.invocations.first)
+        XCTAssertEqual(launch.arguments.suffix(3), ["com.test.App", "-Example", "two words"])
+        XCTAssertEqual(launch.environment?["SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"], path.path)
+    }
+
+    func testAndroidRestoresAutoAndAbsentFontScale() async {
+        let mock = MatrixInspector(android: true)
+        let result = await mock.toolbox().call("run_ui_matrix", arguments: ["appearances":["dark"], "sizes":["xxxl"]])
+        XCTAssertEqual(result?.structuredContent?["restored"], true, result?.text ?? "")
+        let commands = await mock.commands, night = await mock.night, scale = await mock.scale
+        XCTAssertTrue(commands.contains(["-s","emulator-5554","shell","settings","put","system","font_scale","1.3"]))
+        XCTAssertEqual(night, "auto")
+        XCTAssertEqual(scale, "null")
+    }
+
+    func testAndroidActionsAreBoundToPackageAndCoordinatesAreReordered() async throws {
+        let mock = MatrixInspector(android: true)
+        let tools = mock.toolbox()
+        let actions: [JSONValue] = [
+            ["action":"location","latitude":41,"longitude":29],
+            ["action":"permission","service":"contacts","value":"revoke"],
+            ["action":"launch","arguments":["flag=enabled"]]
+        ]
+        for action in actions {
+            let result = await tools.call("device_control", arguments: action)
+            XCTAssertEqual(result?.isError, false, result?.text ?? "")
+        }
+        let reject: [JSONValue] = [
+            ["action":"permission","service":"contacts","value":"reset"], ["action":"contrast","value":"high"],
+            ["action":"launch","arguments":["x=value; echo hello"]], ["action":"clear_location"],
+            ["action":"route","points":[[0,0],[40,35]]]
+        ]
+        for action in reject {
+            let result = await tools.call("device_control", arguments: action)
+            XCTAssertEqual(result?.isError, true)
+        }
+        let commands = await mock.commands
+        XCTAssertEqual(commands.count, 2)
+        XCTAssertEqual(commands[0], ["-s","emulator-5554","emu","geo","fix","29.0","41.0"])
+        XCTAssertEqual(commands[1].suffix(3), ["revoke","com.example.Storefront","android.permission.READ_CONTACTS"])
+        let forwarded = await mock.launchArguments
+        XCTAssertEqual(forwarded, ["--es", "flag", "enabled"])
+        XCTAssertEqual(try AndroidAgentInstaller.stringExtras(forwarded), " --es flag enabled")
+        XCTAssertThrowsError(try AndroidAgentInstaller.stringExtras(["--es", "key", "bad; value"]))
+        XCTAssertThrowsError(try AndroidAgentInstaller.stringExtras(["-n", "other", "app"]))
+    }
+
+    func testAndroidMoviePullAndCleanupAreBoundToSameGeneratedPath() async throws {
+        let mock = MatrixInspector(android: true)
+        let device = try LabDevice(app: mock.app) { _, args, _ in try await mock.execute(args) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let movie = try await device.record(seconds: 3, movies: root)
+        let commands = await mock.commands
+        XCTAssertEqual(try Data(contentsOf: movie), Data("mp4".utf8))
+        XCTAssertEqual(commands.count, 3)
+        XCTAssertEqual(commands.first?.last, "/sdcard/" + movie.lastPathComponent)
+        XCTAssertEqual(commands[1].suffix(2), [commands[0].last!, movie.path])
+        XCTAssertEqual(commands[2].suffix(3), ["rm","-f",commands[0].last!])
+    }
+
+    func testRevokingRecordingAccessDiscardsTheEmulatorFileBeforePull() async throws {
+        let mock = MatrixInspector(android: true)
+        let device = try LabDevice(app: mock.app) { _, args, _ in try await mock.execute(args) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            _ = try await device.record(seconds: 2, movies: root) {
+                if await !mock.commands.isEmpty { throw ToolError("Access expired") }
+            }
+            XCTFail("Recording was kept after access expired")
+        } catch let error as ToolError {
+            XCTAssertEqual(error.message, "Access expired")
+        }
+        let commands = await mock.commands
+        let remote = try XCTUnwrap(commands.first?.last)
+        XCTAssertEqual(commands.count, 2)
+        XCTAssertEqual(commands.last?.suffix(3), ["rm", "-f", remote])
+        XCTAssertFalse(commands.contains { $0.contains("pull") })
+    }
+
+    func testGPXImportRejectsEntitiesAndInvalidPointsAndHandlesNamespaces() throws {
+        let valid = #"<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg><trkpt lat="0" lon="179.999"/><trkpt lat="0" lon="-179.999"/></trkseg></trk></gpx>"#
+        let points = try DeviceRoute.waypoints(gpx: Data(valid.utf8))
+        XCTAssertEqual(try DeviceRoute.distanceInMeters(points: points), 222.4, accuracy: 0.1)
+        let coordinates = try LabCoordinate.route(Arguments(["points":points]))
+        let plan = try LabCoordinate.samples(coordinates, metersPerSecond: 20)
+        XCTAssertEqual(plan.last?.seconds ?? 0, 11.12, accuracy: 0.02)
+        XCTAssertTrue(plan.allSatisfy { abs($0.point.lon) > 179 })
+        for invalid in ["<gpx/>", "<!DOCTYPE gpx><gpx/>", "<html/>", valid.replacingOccurrences(of: "179.999", with: "181")] {
+            XCTAssertThrowsError(try DeviceRoute.waypoints(gpx: Data(invalid.utf8)))
+        }
+    }
+
+    func testSimulatorCommandsTargetOnlySelectedAppAndCleanUpPayloadFile() async throws {
+        let mock = MatrixInspector()
+        let tools = mock.toolbox()
+        let gpx = #"<gpx><rte><rtept lat="41" lon="29"/><rtept lat="41.01" lon="29.02"/></rte></gpx>"#
+        let actions: [JSONValue] = [
+            ["action":"push","payload":["aps":["alert":"Hi"]]], ["action":"launch","arguments":["-Flag","two words"]],
+            ["action":"permission","service":"location","value":"reset"], ["action":"status_bar","value":"clean"],
+            ["action":"route","gpx":.string(gpx),"speed":12], ["action":"clear_location"]
+        ]
+        for action in actions {
+            let result = await tools.call("device_control", arguments: action)
+            XCTAssertEqual(result?.isError, false, result?.text ?? "")
+        }
+        let commands = await mock.commands, push = await mock.status, arguments = await mock.launchArguments
+        XCTAssertEqual(push, "Hi")
+        XCTAssertEqual(arguments, ["-Flag","two words"])
+        XCTAssertEqual(commands.count, 5)
+        XCTAssertTrue(commands.allSatisfy { $0[0] == "simctl" && $0[2] == mock.app.simulatorUDID })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(commands[0].last)))
+        XCTAssertEqual(commands[1].suffix(3), ["reset","location","com.example.Storefront"])
+        XCTAssertTrue(commands[2].contains("9:41"))
+        XCTAssertEqual(commands[3].suffix(4), ["start","--speed=12.0","41.0,29.0","41.01,29.02"])
+        XCTAssertEqual(commands[4].last, "clear")
+    }
+}

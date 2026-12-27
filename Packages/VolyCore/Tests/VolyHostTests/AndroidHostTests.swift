@@ -429,7 +429,7 @@ final class AndroidAgentInstallerTests: XCTestCase {
             + "dex=/data/user/0/com.example.app/code_cache/voly-abc123/voly-agent.dex,"
             + "socket=voly-agent-4242-0123456789abcdef,"
             + "token=0123456789abcdef0123456789abcdef,"
-            + "info=voly-agent-0123456789abcdef.json")
+            + "info=voly-agent-0123456789abcdef.json,network=1")
         XCTAssertEqual(adb.calls.last, [
             "-s", "emulator-5554", "forward", "tcp:0", "localabstract:voly-agent-4242-0123456789abcdef",
         ])

@@ -14,6 +14,12 @@ private final class FakeInspector: MCPInspecting, @unchecked Sendable {
     var accessLevel = MCPAccess.full
     var temporaryWriteTarget: String?
     var showsPreferenceValues = true
+    var allowsNetworkRead = false
+    var allowsNetworkChanges = false
+    var allowsDeviceControls = false
+    var allowsPerformance = false
+    var allowsReports = false
+    var allowsConsole = false
     var appList: [MCPApp] = [FakeInspector.shop]
     var simulators: [MCPSimulator] = [FakeInspector.phone]
     var selected: (appID: String, viewID: ObjectID)?
@@ -193,7 +199,9 @@ final class MCPToolboxTests: XCTestCase {
         let changing = Set(MCPToolbox.definitions.filter(\.changesApp).map(\.name))
         XCTAssertEqual(changing, ["set_property", "set_constraint", "navigate", "set_language", "open_url",
                                   "set_user_default", "relaunch_app", "test_localizations",
-                                  "apply_source_change", "undo_changes", "redo_changes"])
+                                  "apply_source_change", "undo_changes", "redo_changes", "run_ui_matrix", "device_control",
+                                  "trace_pause", "trace_clear", "capture_launch", "mock_set", "mock_clear",
+                                  "throttle", "response_contract", "run_scenario", "save_link"])
         XCTAssertEqual(Set(MCPToolbox.definitions.map(\.name)).count, MCPToolbox.definitions.count)
     }
 
@@ -920,5 +928,206 @@ extension MCPToolboxTests {
             guard case .setLocalizationOverride(let change) = entry.command else { return nil }
             return entry.appID + "/" + (change.language ?? "system")
         }, ["peer-shop/fr", "peer-shop/system", "peer-notes/fr", "peer-notes/system"])
+    }
+}
+
+private actor TestNetworkAgent {
+    var rule: String?
+    var commands: [String] = []
+    var requests: [JSONValue] = []
+    let produceHit: Bool
+
+    init(produceHit: Bool) { self.produceHit = produceHit }
+    func answer(_ command: DebugAction) throws -> Response {
+        let input = try JSONValue.parse(Data(command.payload.utf8))
+        commands.append(command.name)
+        requests.append(input)
+        var result: JSONValue = [:]
+        switch command.name {
+        case "mock_set": rule = input["rule_id"]?.stringValue
+        case "mock_clear":
+            if input["rule_id"]?.stringValue == rule { rule = nil }
+        case "trace_read":
+            let event: JSONValue = [
+                "method":"GET", "host":"local.test", "path":"/orders", "id":11, "status":500,
+                "duration_ms":301, "mocked":true, "rule_id":.string(produceHit ? rule ?? "old" : "old"),
+                "shape":"{\"result\":\"string\"}"
+            ]
+            result = ["events":[event], "dropped":0, "paused":false, "coverage":"test"]
+        default: break
+        }
+        return .debugResult(.init(name:command.name, payload:String(decoding:result.encoded(),as:UTF8.self)))
+    }
+}
+
+extension MCPToolboxTests {
+    private func useDiagnostics(produceHit: Bool = true) -> TestNetworkAgent {
+        let agent = TestNetworkAgent(produceHit: produceHit)
+        inspector.appList = [MCPApp(id:"one", name:"Shop", bundleIdentifier:"dev.shop", pid:31,
+                                    simulatorUDID:UUID().uuidString, simulatorName:"iPhone", isShownInVoly:true)]
+        inspector.allowsDeviceControls = true
+        inspector.allowsNetworkRead = true
+        inspector.allowsNetworkChanges = true
+        inspector.allowsReports = true
+        inspector.answer = { command, _ in
+            switch command {
+            case .debugAction(let action): return try await agent.answer(action)
+            case .describeScreen: return .screenDescription(Self.cartScreen())
+            case .captureScreenshot:
+                return .screenshot(ScreenshotImage(png: Self.png(width: 393, height: 852),
+                                                   pixelWidth: 393, pixelHeight: 852, scale: 1, orientation: .portrait))
+            case .openURL: return .urlResult(success: true, error: nil)
+            default: return .ack
+            }
+        }
+        return agent
+    }
+
+    func test_diagnostic_capabilities_are_separate_and_off_by_default() async throws {
+        _ = useDiagnostics()
+        inspector.allowsDeviceControls = false
+        inspector.allowsNetworkRead = false
+        inspector.allowsReports = false
+        for action in ["trace_read","trace_clear","mock_set","create_issue_report","design_diff","app_console","performance_sample","saved_links","capture_launch"] {
+            let result = try await call(action)
+            XCTAssertTrue(result.isError, action)
+        }
+        XCTAssertTrue(inspector.sent.isEmpty)
+        inspector.allowsNetworkRead = true
+        inspector.allowsNetworkChanges = false
+        let trace = try await call("trace_read")
+        XCTAssertFalse(trace.isError, trace.text)
+        let denied = try await call("throttle", ["offline":true])
+        XCTAssertTrue(denied.isError)
+        inspector.allowsNetworkChanges = true
+        inspector.accessLevel = .readOnly
+        inspector.temporaryWriteTarget = "one"
+        let change = try await call("mock_set", ["host":"local.test","path":"/orders","method":"GET","status":500])
+        XCTAssertTrue(change.isError)
+    }
+
+    func test_trace_window_preserves_startup_across_pages_and_reports_any_gap() {
+        var window = NetworkTraceWindow(capacity: 512)
+        func page(_ ids: ClosedRange<Int>, schemas: Bool = true) -> JSONValue {
+            let rows: [JSONValue] = ids.map { ["id": .int(Int64($0)), "shape": "string"] }
+            return ["events": .array(rows), "inspect_json": .bool(schemas)]
+        }
+        window.consume(page(1...200))
+        window.consume(page(200...399))
+        window.consume(page(400...512))
+        XCTAssertEqual(window.events.count, 512)
+        XCTAssertEqual(window.events.first?["id"], 1)
+        XCTAssertEqual(window.missed, 0)
+        window.consume(page(515...515, schemas: false))
+        XCTAssertEqual(window.missed, 2)
+        XCTAssertEqual(window.evicted, 1)
+        XCTAssertTrue(window.events.allSatisfy { $0["shape"] == nil })
+        window.consume(["cleared_through": 515, "events":[]])
+        XCTAssertTrue(window.events.isEmpty)
+        window.consume(page(516...516))
+        XCTAssertEqual(window.missed, 0)
+        XCTAssertEqual(window.cursor, 516)
+    }
+
+    func test_analytics_preserves_counts_filters_and_percentile_boundaries() {
+        let rows: [JSONValue] = [0,99,100,299,300,999,1000,2999,3000,5000].enumerated().map { i, value in
+            ["method":"GET","host":"example.org","path":"/ping","duration_ms":.int(Int64(value)),
+             "status":i == 8 ? 502 : 200,"mocked":.bool(i == 8)]
+        }
+        let summary = NetworkAnalysis.summarize(rows)
+        XCTAssertEqual(summary["histogram"], [2,2,2,2,2])
+        XCTAssertEqual(summary["p50_ms"]?.doubleValue, 300)
+        XCTAssertEqual(summary["p95_ms"]?.doubleValue, 5000)
+        XCTAssertEqual(summary["failed"], 1)
+        XCTAssertEqual(summary["repeated"]?.arrayValue?.first?["count"],10)
+        XCTAssertEqual(rows.filter { NetworkAnalysis.matches($0,query:"method:get host:example status:>=500 slow:>300ms mocked:true /ping") }.count,1)
+        XCTAssertEqual(NetworkAnalysis.summarize([])["p50_ms"], .null)
+    }
+
+    func test_trace_latest_and_cursor_and_contract_lifecycle() async throws {
+        let agent = useDiagnostics()
+        let tools = toolbox()
+        let trace = await tools.call("trace_read", arguments:["query":"status:>=500"])
+        XCTAssertEqual(trace?.structuredContent?["cursor"],11)
+        let next = await tools.call("wait_for_request", arguments:["after":10,"query":"method:get"])
+        XCTAssertEqual(next?.structuredContent?["events"]?.arrayValue?.count,1)
+        let requests = await agent.requests
+        XCTAssertNil(requests.first?["after"])
+        XCTAssertEqual(requests.last?["after"],10)
+        for action in ["save","compare","remove","compare"] {
+            let result = await tools.call("response_contract",arguments:["action":.string(action),"id":11])
+            if action == "compare", result?.isError == false { XCTAssertEqual(result?.structuredContent?["matches"],true) }
+        }
+        let missing = await tools.call("response_contract",arguments:["action":"compare","id":11])
+        XCTAssertTrue(missing?.isError == true)
+    }
+
+    func test_rules_reject_patterns_unsafe_inputs_and_unbounded_settings() throws {
+        let rule: [String:JSONValue] = ["method":"GET","host":"local.test","path":"/orders","status":503,"body":"[]"]
+        let clean = try MCPToolbox.validatedRule(Arguments(.object(rule)))
+        XCTAssertEqual(clean["once"], true)
+        XCTAssertEqual(clean["ttl_seconds"],60)
+        let invalid: [String:JSONValue] = ["method":"*","path":"/orders?secret=1","host":"*.test","status":999,"body":"<html>","ttl_seconds":301,"delay_ms":-1]
+        for (key,value) in invalid {
+            var copy = rule; copy[key] = value
+            XCTAssertThrowsError(try MCPToolbox.validatedRule(Arguments(.object(copy))), key)
+        }
+    }
+
+    func test_scenario_requires_its_own_event_and_cleans_up_on_timeout() async throws {
+        let agent = useDiagnostics(produceHit: false)
+        let result = try await call("run_scenario",["method":"GET","host":"local.test","path":"/orders",
+                                                   "status":500,"accessibility_id":"cart.title","timeout_ms":250])
+        XCTAssertTrue(result.isError, result.text)
+        XCTAssertTrue(describeRequests().isEmpty)
+        let rule = await agent.rule
+        let commands = await agent.commands
+        XCTAssertNil(rule)
+        XCTAssertEqual(commands.last,"mock_clear")
+    }
+
+    func test_scenario_waits_for_visible_ui_and_restores() async throws {
+        let agent = useDiagnostics()
+        let result = try await call("run_scenario",["method":"GET","host":"local.test","path":"/orders",
+                                                  "url":"shop://cart","status":500,"accessibility_id":"cart.title"])
+        XCTAssertFalse(result.isError,result.text)
+        XCTAssertEqual(result.structuredContent?["restored"],true)
+        XCTAssertEqual(result.structuredContent?["view"]?["view"],3)
+        XCTAssertGreaterThanOrEqual(describeRequests().count,3)
+        let rule = await agent.rule
+        XCTAssertNil(rule)
+    }
+
+    func test_pinned_links_do_not_keep_secrets_and_can_verify_destination() async throws {
+        _ = useDiagnostics()
+        let tools = toolbox()
+        let blocked = await tools.call("save_link", arguments:["url":"shop://cart?token=1"])
+        XCTAssertTrue(blocked?.isError == true)
+        _ = await tools.call("save_link",arguments:["url":"shop://cart"])
+        let saved = await tools.call("saved_links",arguments:[:])
+        XCTAssertEqual(saved?.structuredContent?["urls"], ["shop://cart"])
+        let result = try await call("open_url", ["url":"shop://cart","accessibility_id":"cart.title"])
+        XCTAssertEqual(result.structuredContent?["view"],3)
+    }
+
+    func test_comparison_and_report_escape_and_mask_untrusted_text() async throws {
+        _ = useDiagnostics()
+        let report = try await call("create_issue_report", ["steps":"Hello <script>x</script> & bye"])
+        let html = try XCTUnwrap(report.structuredContent?["html"]?.stringValue,report.text)
+        XCTAssertTrue(html.contains("Hello &lt;script&gt;x&lt;/script&gt; &amp; bye"))
+        XCTAssertFalse(html.contains("Your cart"))
+        let png = Self.png(width:393,height:852)
+        let diff = try await call("design_diff",["png":.string(png.base64EncodedString()),"include_capture":true])
+        XCTAssertEqual(diff.structuredContent?["changed"],0,diff.text)
+        XCTAssertEqual(diff.content.count,3)
+        XCTAssertThrowsError(try PixelDifference.compare(Data(),png,tolerance:0,top:0,bottom:0))
+        XCTAssertThrowsError(try PixelDifference.compare(Self.png(width:20,height:20),png,tolerance:0,top:0,bottom:0))
+        XCTAssertThrowsError(try PixelDifference.compare(png,png,tolerance:0,top:60,bottom:60))
+    }
+
+    func test_console_excludes_sensitive_lines_before_filtering() {
+        let raw = "Started UI\nAuthorization: Bearer 123\ntoken=42\ncontact hello@example.org\nhttps://example.org/path?t=42\nUI present"
+        XCTAssertEqual(MCPToolbox.consoleLines(raw, filter:"ui"), ["Started UI","UI present"])
+        XCTAssertEqual(MCPToolbox.consoleLines(raw, filter:""), ["Started UI","UI present"])
     }
 }

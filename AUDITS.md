@@ -63,6 +63,33 @@ Agents can call all three tools with read-only access. A live call without `app`
 
 For live checks, omit both demo arguments and pass the saved configuration. Only `audit_screen` includes automatic suggestions. Inspect `violations`, `skipped`, `incomplete` and the individual `status` fields. A violation is a successful tool call with a failed assertion.
 
+## Test screen variants
+
+Open **Inspection Lab → UI test matrix** on the screen to check. Choose languages, optional forced RTL, light and dark appearances, text sizes, and additional running apps. Increased contrast is available on iOS Simulator. Enable **Apply saved checks** to reuse the current app’s rules. The matrix runs up to 24 combinations. Omitted settings retain their current values. Preview images are unmasked and opt-in.
+
+Agents call `run_ui_matrix` with the same `config` as `audit_screen`. The existing `test_localizations` tool also accepts `config`. Use exact `list_apps` handles in `additional_apps`. Each row in `structuredContent.results` includes requested settings, observed appearance and text size, notes and an audit. A partial row needs review. Android may recreate the activity and apps may override device settings. Voly attempts to restore the original settings even on cancellation and reports any failure. It leaves conflicting external display changes in place.
+
+Both CLI commands below use a running Voly.app. For agent and CLI changes, enable **AI Agents → Allow Agents to Change the App**. Device actions and display variants also require **AI Agents → Diagnostics • Until Quit → Simulator controls**. The matrix shares the exit codes and report formats of `check`.
+
+```sh
+"$VOLYCTL" matrix --app "$BUNDLE" --languages en,fr --appearances light,dark \
+  --sizes large,xxxl --config voly-checks.json --format junit --fail-on-skipped > matrix.xml
+"$VOLYCTL" device route --app "$BUNDLE" --gpx trip.gpx --params '{"speed":12}'
+"$VOLYCTL" device record --app "$BUNDLE" --params '{"seconds":10}'
+```
+
+## Device controls
+
+**Device Controls** and the MCP tool `device_control` target the simulator or emulator running the chosen app. They do not support physical devices. Send `action` and the fields shown by `volyctl device --help`. For example, `{"action":"appearance","value":"dark"}` changes the entire device until changed again.
+
+| Action | Behavior |
+| --- | --- |
+| `appearance`, `size`, `contrast` | Choose light or dark, a Dynamic Type or Android font-scale preset, or iOS normal or high contrast. |
+| `location`, `route`, `clear_location` | Supply latitude and longitude or 2–500 pairs in `points` or GPX text in `gpx`. Speed is in m/s. Android playback lasts up to 60 seconds and keeps the last location. On iOS, clear location to stop playback. |
+| `permission`, `launch` | Grant or revoke one permission, or reset it on iOS. Relaunch accepts iOS arguments or Android `key=value` string extras. Both actions may end the debug session. Refresh the process handle afterward. |
+| `push`, `status_bar` | iOS only. Supply an APNs `payload` with an `aps` dictionary, or set the status bar to `clean` or `clear`. |
+| `record` | Record the entire unmasked display for 1–60 seconds without audio. Review the local video in `~/Movies/Voly` before sharing. |
+
 ## Continuous integration
 
 ```sh

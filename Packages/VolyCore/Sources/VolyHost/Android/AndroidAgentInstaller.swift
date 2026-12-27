@@ -165,8 +165,26 @@ public struct AndroidAgentInstaller: Sendable {
         }
     }
 
+    static func stringExtras(_ arguments: [String]) throws -> String {
+        guard arguments.count.isMultiple(of: 3), arguments.count <= 96 else {
+            throw AndroidAttachError.failed("Expected Android string extras.")
+        }
+        for i in stride(from: 0, to: arguments.count, by: 3) {
+            guard arguments[i] == "--es",
+                  arguments[i + 1].range(of: #"^[A-Za-z][A-Za-z0-9_.-]{0,63}\z"#, options: .regularExpression) != nil,
+                  arguments[i + 2].range(of: #"^[A-Za-z0-9_./:@,+-]{1,512}\z"#, options: .regularExpression) != nil else {
+                throw AndroidAttachError.failed("Invalid Android string extra.")
+            }
+        }
+        return arguments.isEmpty ? "" : " " + arguments.joined(separator: " ")
+    }
+
     /// Attach the agent to `process` and wait until it listens.
-    public func attach(serial: String, device: AndroidDevice, process: AndroidProcess) async throws -> AndroidAgentEndpoint {
+    public func attach(serial: String, device: AndroidDevice, process: AndroidProcess,
+                       atLaunch: Bool = false, arguments: [String] = []) async throws -> AndroidAgentEndpoint {
+        if atLaunch && (!device.isEmulator || device.serial != serial || !AndroidDevicePolicy.isEmulator(serial)) {
+            throw AndroidAttachError.failed("Launch capture requires an emulator.")
+        }
         let package = process.package
         guard Self.isShellSafe(package) else { throw AndroidAttachError.failed("Unexpected package name \(package).") }
         guard let abi = Self.abi(for: process, deviceABIs: device.abis, available: Set(payload.loaders.keys)) else {
@@ -210,9 +228,26 @@ public struct AndroidAgentInstaller: Sendable {
         }
         let directory = "\(dataDirectory)/\(cache)"
         let options = "dex=\(directory)/\(dex),socket=\(socket),token=\(token),info=\(info)"
-        let attached = try await adb.shell(
-            serial, "cmd activity attach-agent \(process.pid) \(directory)/\(loader)=\(options)", timeout: 15
-        )
+            + (device.isEmulator && AndroidDevicePolicy.isEmulator(serial) ? ",network=1" : "")
+            + (atLaunch ? ",launch=1" : "")
+        let command: String
+        if atLaunch {
+            // Android's debug-only startup attachment. Scope the launcher intent to the
+            // selected package, and use the same staged files and handshake as late attach.
+            let extras = try Self.stringExtras(arguments)
+            let intent = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
+            let resolved = try await adb.shell(serial, "cmd package resolve-activity --brief \(intent) -p \(package)")
+            guard resolved.succeeded, let component = resolved.text.split(whereSeparator: \.isWhitespace).last.map(String.init),
+                  component.hasPrefix(package + "/"),
+                  component.dropFirst(package.count + 1).range(of: #"^[a-zA-Z0-9_.$]+\z"#, options: .regularExpression) != nil else {
+                throw AndroidAttachError.failed("No launcher activity found for the selected package.")
+            }
+            command = "am start -S --attach-agent-bind \(directory)/\(loader)=\(options)"
+                + " \(intent) -n '\(component)'" + extras
+        } else {
+            command = "cmd activity attach-agent \(process.pid) \(directory)/\(loader)=\(options)"
+        }
+        let attached = try await adb.shell(serial, command, timeout: 15)
         let complaint = (attached.text + " " + attached.errorText).lowercased()
         guard attached.succeeded, !complaint.contains("exception"), !complaint.contains("error") else {
             if complaint.contains("unknown process") || complaint.contains("no process") { throw AndroidAttachError.processGone }
@@ -222,9 +257,12 @@ public struct AndroidAgentInstaller: Sendable {
         // The agent writes this file once its socket is listening.
         var label = package
         var listening = false
+        var attachedPID = process.pid
         for _ in 0..<25 {
             let read = try await adb.shell(serial, "run-as \(package) cat cache/\(info)", timeout: 8)
-            if read.succeeded, let written = Self.parseInfo(read.stdout), written.pid == process.pid {
+            if read.succeeded, let written = Self.parseInfo(read.stdout),
+               written.pid > 0, atLaunch ? written.pid != process.pid : written.pid == process.pid {
+                attachedPID = written.pid
                 label = written.label ?? package
                 listening = true
                 break
@@ -243,7 +281,7 @@ public struct AndroidAgentInstaller: Sendable {
         else {
             throw AndroidAttachError.failed("adb could not forward a port to the agent: \(Self.detail(forwarded))")
         }
-        return AndroidAgentEndpoint(serial: serial, package: package, pid: process.pid, label: label, port: port, token: token)
+        return AndroidAgentEndpoint(serial: serial, package: package, pid: attachedPID, label: label, port: port, token: token)
     }
 
     /// Give back the port `attach` took.
@@ -258,9 +296,9 @@ public struct AndroidAgentInstaller: Sendable {
 
     static func parseInfo(_ data: Data) -> Info? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let pid = object["pid"] as? Int
+              let pid = object["pid"] as? Int, let value = Int32(exactly: pid)
         else { return nil }
-        return Info(pid: Int32(pid), label: object["label"] as? String)
+        return Info(pid: value, label: object["label"] as? String)
     }
 
     private static func saysNotDebuggable(_ output: AdbOutput) -> Bool {

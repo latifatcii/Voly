@@ -234,6 +234,8 @@ extension MCPToolbox {
             description: "Ask the app to open a URL — a deep link or universal link — as if it had been tapped.",
             inputSchema: schema([
                 ("url", string("The full URL, e.g. myapp://settings/profile.")),
+                ("accessibility_id", string("Verify a stable visible destination in this app after opening.")),
+                ("timeout_ms", integer("How long to wait for the destination.")),
                 app,
             ], required: ["url"]),
             changesApp: true
@@ -265,7 +267,7 @@ extension MCPToolbox {
             ], required: ["bundle_id"]),
             changesApp: true
         ),
-    ] + auditTools + historyTools + interactionTools + labTools
+    ] + auditTools + historyTools + interactionTools + labTools + diagnosticsTools
 
     // MARK: - Schema helpers
 

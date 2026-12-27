@@ -159,6 +159,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     // MARK: - AI agents
 
+    @objc private func toggleScope(_ item: NSMenuItem) {
+        guard let access = agentAccess, access.isEnabled, let name = item.representedObject as? String,
+              let scope = MCPService.Scope(rawValue: name) else { return }
+        if !access.scopes.insert(scope).inserted { access.scopes.remove(scope) }
+    }
+
     private func rebuildAgentsMenu() {
         agentsMenu.removeAllItems()
         guard let access = agentAccess else { return }
@@ -190,6 +196,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         values.isEnabled = access.isEnabled
         values.target = access.isEnabled ? self : nil
         agentsMenu.addItem(values)
+        let scopes = NSMenu()
+        for scope in MCPService.Scope.allCases {
+            let item = NSMenuItem(title: scope.rawValue, action: #selector(toggleScope(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = scope.rawValue
+            item.state = access.scopes.contains(scope) ? .on : .off
+            item.isEnabled = access.isEnabled
+            scopes.addItem(item)
+        }
+        let permissions = NSMenuItem(title: "Diagnostics • Until Quit", action: nil, keyEquivalent: "")
+        permissions.submenu = scopes
+        agentsMenu.addItem(permissions)
 
         agentsMenu.addItem(.separator())
         for (title, text) in [

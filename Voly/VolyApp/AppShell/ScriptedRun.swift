@@ -7,6 +7,13 @@ import Foundation
 /// advertising over Bonjour are ignored — so a test never touches the
 /// simulators or apps someone is working in.
 nonisolated enum ScriptedRun {
+    /// Restrict scripted diagnostics to selected fixture packages.
+    static let testApps: Set<String> = {
+        guard simulators != nil, ProcessInfo.processInfo.environment["VOLY_SCRIPTED_RUN"] == "1",
+              let packages = ProcessInfo.processInfo.environment["VOLY_SCRIPTED_APPS"] else { return [] }
+        return Set(packages.split(separator: ",").map(String.init))
+    }()
+
     static let simulators: Set<String>? = {
         guard let list = ProcessInfo.processInfo.environment["VOLY_SCRIPTED_SIMULATORS"], !list.isEmpty else {
             return nil

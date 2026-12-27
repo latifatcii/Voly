@@ -27,7 +27,7 @@ final class MCPService {
 
     /// Agents may read from apps at all.
     var isEnabled: Bool {
-        didSet { defaults.set(isEnabled, forKey: Self.enabledKey); temporaryWriteTarget = nil }
+        didSet { defaults.set(isEnabled, forKey: Self.enabledKey); temporaryWriteTarget = nil; if !isEnabled { scopes.removeAll() } }
     }
     /// Agents may also change the running app (properties, constraints,
     /// navigation, language, defaults, relaunch).
@@ -39,6 +39,17 @@ final class MCPService {
     var showsPreferenceValues: Bool {
         didSet { defaults.set(showsPreferenceValues, forKey: "voly.mcp.preferenceValues") }
     }
+    /// Diagnostics scopes deliberately expire when Voly quits or access is disabled.
+    enum Scope: String, CaseIterable {
+        case network = "Network summaries"
+        case changes = "Network simulation"
+        case device = "Simulator controls"
+        case console = "App console"
+        case performance = "Performance metrics"
+        case reports = "Issue reports"
+    }
+    var scopes = Set<Scope>()
+    private(set) var recentCalls: [ToolCall] = []
     private(set) var lastToolCall: ToolCall?
     private(set) var toolCallCount = 0
     /// Why agents can't reach this Voly, when the socket couldn't be opened.
@@ -54,6 +65,11 @@ final class MCPService {
         let scripted = ScriptedRun.simulators != nil && ProcessInfo.processInfo.environment["VOLY_SCRIPTED_RUN"] == "1"
         #else
         let scripted = false
+        #endif
+        #if DEBUG
+        if scripted, ProcessInfo.processInfo.environment["VOLY_DIAGNOSTICS_TESTS"] == "1" {
+            scopes = Set(Scope.allCases)
+        }
         #endif
         isEnabled = scripted || (defaults.object(forKey: Self.enabledKey) as? Bool ?? true)
         allowsChanges = scripted || defaults.bool(forKey: Self.changesKey)
@@ -72,7 +88,7 @@ final class MCPService {
             name: "voly", title: "Voly", version: MCPRelay.appVersion,
             instructions: MCPToolbox.instructions,
             provider: MCPToolbox(inspector: MCPSessionBridge(service: self, session: session),
-                                 editHistory: session.editHistory, lab: session.lab)
+                                 editHistory: session.editHistory, diagnosticsState: session.diagnosticsState, lab: session.lab)
         )
         let listener = MCPSocketListener { line in await server.handle(line: line) }
         do {
@@ -101,6 +117,8 @@ final class MCPService {
 
     fileprivate func note(_ name: String) {
         lastToolCall = ToolCall(name: name, date: Date())
+        if let lastToolCall { recentCalls.insert(lastToolCall, at: 0) }
+        if recentCalls.count > 50 { recentCalls.removeLast() }
         toolCallCount += 1
         log.info("tool call: \(name, privacy: .public)")
     }
@@ -128,6 +146,18 @@ final class MCPSessionBridge: MCPInspecting {
     var showsPreferenceValues: Bool {
         get async { local || service?.showsPreferenceValues == true }
     }
+
+    var allowsDeviceControls: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.device) == true) } }
+
+    var allowsNetworkRead: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.network) == true) } }
+
+    var allowsNetworkChanges: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.changes) == true) } }
+
+    var allowsConsole: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.console) == true) } }
+
+    var allowsPerformance: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.performance) == true) } }
+
+    var allowsReports: Bool { get async { local || (service?.isEnabled == true && service?.scopes.contains(.reports) == true) } }
 
     func apps() async -> [MCPApp] {
         guard let session else { return [] }
@@ -236,6 +266,27 @@ final class MCPSessionBridge: MCPInspecting {
         return try await session.android.screenshot(serial: serial)
     }
 
+    func launch(_ app: MCPApp, arguments: [String]) async throws {
+        guard let session, let bundle = app.bundleIdentifier, let serial = app.simulatorUDID, let pid = app.pid,
+              (await apps()).contains(where: { $0.id == app.id && $0.pid == pid }) else {
+            throw InspectorError.unavailable("Choose a connected simulator app.")
+        }
+        if app.platform == .android {
+            try await session.android.captureLaunch(package: bundle, on: serial, pid: pid, arguments: arguments)
+        } else {
+            try await session.simulators.relaunch(bundleIdentifier: bundle, on: serial, arguments: arguments)
+        }
+        await session.refreshDiscovery()
+    }
+
+    func captureLaunch(_ app: MCPApp) async throws {
+        try await launch(app, arguments: [])
+    }
+
+    func diagnosticHistory() async -> [JSONValue] {
+        (service?.recentCalls ?? []).map { ["name": .string($0.name), "date": .string($0.date.ISO8601Format())] }
+    }
+
     func noteToolCall(_ name: String) async {
         if !local { service?.note(name) }
     }
@@ -246,13 +297,14 @@ extension InspectorSession {
     func runInspectorTool(_ name: String, _ args: [String: JSONValue] = [:]) async throws -> MCPToolResult {
         guard let peer = state.activePeerID else { throw InspectorError.unavailable("Connect to an app first.") }
         let tools = MCPToolbox(inspector: MCPSessionBridge(service: agentAccess, session: self, local: true),
-                               editHistory: editHistory, lab: lab)
+                               editHistory: editHistory, diagnosticsState: diagnosticsState, lab: lab)
         var input = args
         input["app"] = .string(peer)
         guard let result = await tools.call(name, arguments: .object(input)) else {
             throw InspectorError.unavailable("Unknown action: \(name)")
         }
-        guard state.activePeerID == peer else { throw InspectorError.unavailable("The selected app changed.") }
+        let replacesProcess = name == "capture_launch" || (name == "device_control" && ["launch", "permission"].contains(args["action"]?.stringValue ?? ""))
+        guard state.activePeerID == peer || replacesProcess else { throw InspectorError.unavailable("The selected app changed.") }
         if result.isError { throw InspectorError.unavailable(result.text) }
         return result
     }

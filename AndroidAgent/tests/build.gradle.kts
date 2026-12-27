@@ -69,5 +69,6 @@ dependencies {
     testImplementation("androidx.compose.foundation:foundation:$compose")
     testImplementation("androidx.activity:activity:1.9.3")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("org.robolectric:robolectric:4.14.1")
 }

@@ -21,7 +21,8 @@ extension MCPToolbox {
               beforeViews.map(\.frame) == afterViews.map(\.frame),
               beforeViews.map(\.presentationFrame) == afterViews.map(\.presentationFrame),
               zip(beforeViews, afterViews).allSatisfy({ a, b in
-                  a.text == b.text && a.placeholder == b.placeholder && a.value == b.value
+                  a.className == b.className && a.text == b.text && a.placeholder == b.placeholder && a.value == b.value
+                      && a.accessibilityLabel == b.accessibilityLabel
                       && a.state == b.state && a.accessibilityElements == b.accessibilityElements
               }) else {
             throw ToolError("Screen changed during capture. Try again after layout settles.")
@@ -63,27 +64,29 @@ struct SmartScreenshot {
             throw ToolError("A requested mask or the capture bounds could not be found.")
         }
         var boxes: [CGRect] = []
+        var maskedFrames = Set<CGRectCodable>()
+        func mask(_ frame: CGRectCodable) {
+            let visible = frame.cg.intersection(area)
+            guard !visible.isEmpty, maskedFrames.insert(CGRectCodable(visible)).inserted else { return }
+            boxes.append(visible.offsetBy(dx: -area.minX, dy: -area.minY))
+        }
         var regions: [Region] = []
         for item in nodes {
-            let clipped = item.frame.cg.intersection(area)
-            guard !clipped.isEmpty else { continue }
-            let local = clipped.offsetBy(dx: -area.minX, dy: -area.minY)
             let name = item.className
             let sensitive = item.state.contains("secure") || name.contains("TextField") || name.contains("EditText")
                 || masks.contains(item.id)
-            if sensitive || (maskText && (item.text != nil || item.placeholder != nil || item.value != nil)) {
-                boxes.append(local)
-                if let presentation = item.presentationFrame, presentation != item.frame {
-                    let visible = presentation.cg.intersection(area)
-                    if !visible.isEmpty { boxes.append(visible.offsetBy(dx: -area.minX, dy: -area.minY)) }
-                }
+            // The model can already be outside the screenshot while the presentation
+            // layer or an accessibility child is still visible in window coordinates.
+            if sensitive || (maskText && (item.text != nil || item.placeholder != nil || item.value != nil || item.accessibilityLabel != nil)) {
+                mask(item.frame)
+                if let presentation = item.presentationFrame { mask(presentation) }
             }
-            if maskText {
-                for ax in item.accessibilityElements ?? [] {
-                    let rect = ax.frame.cg.intersection(area)
-                    if !rect.isEmpty { boxes.append(rect.offsetBy(dx: -area.minX, dy: -area.minY)) }
-                }
+            if maskText || sensitive {
+                for ax in item.accessibilityElements ?? [] { mask(ax.frame) }
             }
+            let clipped = item.frame.cg.intersection(area)
+            guard !clipped.isEmpty else { continue }
+            let local = clipped.offsetBy(dx: -area.minX, dy: -area.minY)
             let style = [item.font, item.textColor, item.backgroundColor, item.cornerRadius.map { "radius \(ScreenDescriptionFormatter.number($0))" }]
                 .compactMap { $0 }.joined(separator: " · ")
             regions.append(Region(name: sensitive ? "Masked" : name, frame: CGRectCodable(local), style: sensitive ? "" : style))

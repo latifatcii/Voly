@@ -35,6 +35,16 @@ static void VolyAgentLoader_Install(void) {
         return;
     }
 
+#if TARGET_OS_SIMULATOR
+    // Register before the app constructs its sessions. Do not move any of the
+    // UIKit bootstrap into this path; it still requires didFinishLaunching.
+    @autoreleasepool {
+        if ([NSProcessInfo.processInfo.arguments containsObject:@"--voly-agent-enabled"]) {
+            return;
+        }
+        voly_agent_install_network();
+    }
+#endif
     NSLog(@"[VolyAgent] loader installed in pid %d", getpid());
 
     gVolyDidFinishLaunchingObserver = [[NSNotificationCenter defaultCenter]

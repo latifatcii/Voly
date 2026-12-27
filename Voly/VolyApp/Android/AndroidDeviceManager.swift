@@ -105,13 +105,17 @@ final class AndroidDeviceManager {
         // app out.
         let excluded = Set(policyProvider().excludedBundleIDs)
         var only: Set<String>?
+        let packages: Set<String>
         #if DEBUG
         // A scripted run touches the simulators it was given and nothing else.
         only = ScriptedRun.simulators
+        packages = ScriptedRun.testApps
+        #else
+        packages = []
         #endif
         let fresh = await integration.refresh(
             wantsDevice: { policy.wants($0) },
-            allowsApp: { !excluded.contains($0) },
+            allowsApp: { !excluded.contains($0) && (packages.isEmpty || packages.contains($0)) },
             only: only
         )
         publish(fresh)
@@ -196,6 +200,12 @@ final class AndroidDeviceManager {
     }
 
     // MARK: - Things done on request
+
+    func captureLaunch(package: String, on serial: String, pid: Int32, arguments: [String] = []) async throws {
+        guard isEnabled(serial), let integration else { throw AdbError.notFound }
+        try await integration.captureLaunch(serial: serial, package: package, pid: pid, arguments: arguments)
+        await refreshAndWait()
+    }
 
     /// Stop the app and start it again. Only ever from a user action.
     func relaunch(package: String, on serial: String) async throws {

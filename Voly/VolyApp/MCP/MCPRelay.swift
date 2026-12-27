@@ -34,7 +34,7 @@ nonisolated enum MCPRelay {
         // travel, or the Voly we start would listen somewhere else.
         var forwarded = [VolyInjectionCoordinator.supportDirectoryEnvironmentKey]
         #if DEBUG
-        forwarded += ["VOLY_SCRIPTED_RUN", "VOLY_SCRIPTED_SIMULATORS"]
+        forwarded += ["VOLY_SCRIPTED_RUN", "VOLY_SCRIPTED_SIMULATORS", "VOLY_SCRIPTED_APPS", "VOLY_DIAGNOSTICS_TESTS"]
         #endif
         let environment = ProcessInfo.processInfo.environment
         let open = Process()

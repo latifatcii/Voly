@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <application android:name=".Fixture" android:label="Voly Network Test"
+        android:usesCleartextTraffic="true" android:allowBackup="false">
+        <activity android:name=".Main" android:exported="true">
+            <!-- Deliberately omit DEFAULT. Capture must resolve the explicit launcher. -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

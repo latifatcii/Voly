@@ -150,6 +150,7 @@ public final class OverlayHost {
         root.view.isUserInteractionEnabled = false
         w.rootViewController = root
         w.isUserInteractionEnabled = false
+        w.accessibilityElementsHidden = true
         w.isHidden = false
         overlayWindow = w
     }

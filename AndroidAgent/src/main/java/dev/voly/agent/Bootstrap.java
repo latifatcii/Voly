@@ -28,6 +28,8 @@ public final class Bootstrap {
 
     private static final Object LOCK = new Object();
     private static volatile Session current;
+    // Read from launch_peer in the native loader, never the authentication token.
+    private static volatile String launchSocket;
     /**
      * One for the life of the process, whichever host session is talking:
      * view ids handed out earlier stay valid when Voly reconnects.
@@ -60,6 +62,13 @@ public final class Bootstrap {
             Log.w("started without a socket name or token; not listening");
             return;
         }
+        if ("1".equals(parsed.get("launch"))) {
+            if (socket.equals(launchSocket)) return;
+            launchSocket = socket;
+        }
+        // --attach-agent-bind runs before Application.onCreate. Don't defer
+        // the recorder until the main queue or our first authenticated UI call.
+        DebugNetwork.enable("1".equals(parsed.get("network")));
         // Attaching again (Voly restarted) replaces the previous session.
         Ui.MAIN.post(() -> {
             synchronized (LOCK) {
@@ -69,6 +78,10 @@ public final class Bootstrap {
             }
         });
     }
+
+    public static boolean networkEnabled() { return DebugNetwork.enabled; }
+
+    public static void observeCall(Object chain) { DebugOkHttp.install(chain); }
 
     private static Map<String, String> parse(String options) {
         Map<String, String> result = new HashMap<>();

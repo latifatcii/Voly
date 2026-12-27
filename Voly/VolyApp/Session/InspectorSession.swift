@@ -38,6 +38,9 @@ final class InspectorSession {
     /// AI agents' way in (MCP). Started by the app delegate.
     let agentAccess = MCPService()
     let editHistory = LiveEditHistory()
+    let diagnosticsState = DiagnosticsState()
+    // The network, device and testing tabs need real interactions in the target app.
+    var wantsAutomaticPicking = true
     let lab = InspectionLab()
     var lastError: String?
     var lastMeasurementSummary: MeasurementSummary?
@@ -51,6 +54,7 @@ final class InspectorSession {
     private var hasAutoConnected: Bool = false
     private let portFileWatcher = PortFileWatcher()
     private var fileDiscoveryTimer: Timer?
+    @ObservationIgnored private weak var navigationPoll: WebSocketClient?
 
     /// - Parameter startDiscovery: false builds a session that never looks
     ///   for or connects to agents — used to render the UI from fixtures.
@@ -252,6 +256,12 @@ final class InspectorSession {
             guard let self else { return }
             Task { @MainActor [weak self] in
                 await self?.pollPortFiles()
+                // A background app may suspend until it returns to the foreground.
+                // Keep at most one outstanding UI refresh per active connection.
+                guard let self, let current = self.client, self.navigationPoll !== current else { return }
+                self.navigationPoll = current
+                await self.refreshNavigationState()
+                if self.navigationPoll === current { self.navigationPoll = nil }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -264,11 +274,13 @@ final class InspectorSession {
             #if DEBUG
             if let only = ScriptedRun.simulators { devices = devices.filter { only.contains($0.udid) } }
             #endif
-            let agents = portFileWatcher.scan(deviceUDIDs: devices.map(\.udid))
+            var agents = portFileWatcher.scan(deviceUDIDs: devices.map(\.udid))
+            #if DEBUG
+            if !ScriptedRun.testApps.isEmpty {
+                agents.removeAll { !ScriptedRun.testApps.contains($0.bundleIdentifier) }
+            }
+            #endif
             connections.updateFileDiscoveredPeers(agents)
-            // The user navigates in the simulator too; keep the Dismiss/Pop
-            // buttons honest without hooking anything in the app.
-            if client != nil { await refreshNavigationState() }
         } catch {
             log.error("pollPortFiles: \(String(describing: error), privacy: .public)")
         }
@@ -430,7 +442,7 @@ final class InspectorSession {
         }
     }
 
-    func exitPickMode() async {
+    func exitPickMode(preserveSelection: Bool = false) async {
         await pickTransition { [self] in
             guard state.pickModeActive else { return }
             hoverMonitor.stop()
@@ -441,7 +453,13 @@ final class InspectorSession {
             }
             measurement.reset()
             lastMeasurementSummary = nil
-            await clearSelection()
+            if preserveSelection {
+                // Interactive panels need taps and screenshots free of highlights,
+                // while Lab still needs the selected view ID for its checks.
+                _ = try? await client?.send(.clearSelection)
+            } else {
+                await clearSelection()
+            }
         }
     }
 
@@ -820,6 +838,7 @@ final class InspectorSession {
 
     /// Look for agents now rather than at the next poll.
     func refreshDiscovery() async {
+        // MCP discovery must not wait for navigation state from the UI's app.
         await pollPortFiles()
     }
 

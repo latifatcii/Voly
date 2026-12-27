@@ -7,7 +7,7 @@ struct TopTabBar: View {
     let hasSelection: Bool
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 3) {
             ForEach(DetailTab.allCases) { tab in
                 let enabled = !tab.requiresSelection || hasSelection
                 Button {

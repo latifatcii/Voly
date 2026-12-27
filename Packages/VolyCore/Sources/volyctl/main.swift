@@ -321,6 +321,8 @@ func run(_ arguments: [String]) async throws {
             try await VolySourceNavigator().open(first)
         }
 
+    case "matrix": try await runMatrix(Array(arguments.dropFirst()))
+    case "device": try await runDevice(Array(arguments.dropFirst()))
     case "mcp":
         MCPStdioRelay.run(
             socketPath: option("--socket", in: arguments) ?? MCPEndpoint.socketPath,

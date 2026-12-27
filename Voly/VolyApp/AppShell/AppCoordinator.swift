@@ -135,6 +135,10 @@ final class AppCoordinator {
         // mode so the next click on a simulator selects a view. Hiding
         // leaves it again (see `exitInteractiveModes`).
         Task { @MainActor [weak self] in
+            guard self?.session.wantsAutomaticPicking == true else { return }
+            #if DEBUG
+            if ScriptedRun.simulators != nil, ProcessInfo.processInfo.environment["VOLY_DIAGNOSTICS_TESTS"] == "1" { return }
+            #endif
             await self?.session.enterPickMode(announceMissingAccessibility: false)
         }
     }

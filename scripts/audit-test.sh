@@ -62,24 +62,47 @@ with tempfile.TemporaryDirectory(prefix="voly-audit-", dir="/tmp") as temp:
         listener.bind(str(endpoint))
         listener.listen()
         listener.settimeout(5)
-        proc = subprocess.Popen([sys.argv[1], "check", "--socket", str(endpoint), "--app", "Shop:123",
-                                 "--config", rules, "--format", "json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            with listener.accept()[0] as client:
-                client.settimeout(5)
-                query = json.loads(client.makefile("rb").readline())
-                assert query["method"] == "tools/call"
-                assert query["params"] == {"name":"audit_screen", "arguments":{"config":config,"app":"Shop:123"}}
-                response = {"jsonrpc":"2.0", "id":query["id"],
-                            "result":{"content":[], "structuredContent":result, "isError":False}}
-                client.sendall(json.dumps(response).encode() + b"\n")
-            out, err = proc.communicate(timeout=5)
-            assert proc.returncode == 2 and json.loads(out) == result, (proc.returncode, out, err)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+        def relay(args, code, tool, fields, data):
+            proc = subprocess.Popen([sys.argv[1], *args, "--socket", str(endpoint)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                with listener.accept()[0] as client:
+                    client.settimeout(5)
+                    query = json.loads(client.makefile("rb").readline())
+                    assert query["method"] == "tools/call"
+                    assert query["params"] == {"name":tool, "arguments":fields}, query["params"]
+                    response = {"jsonrpc":"2.0", "id":query["id"],
+                                "result":{"content":[], "structuredContent":data, "isError":False}}
+                    client.sendall(json.dumps(response).encode() + b"\n")
+                out, err = proc.communicate(timeout=5)
+                assert proc.returncode == code, (proc.returncode, out, err)
+                return out
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+        fields = {"config":config, "app":"Shop:123"}
+        out = relay(["check", "--app", "Shop:123", "--config", rules, "--format", "json"],
+                    2, "audit_screen", fields, result)
+        assert json.loads(out) == result
+
+        label = 'Shop <QA> & "test"'
+        matrix = {"results":[{"audit":result,"label":label}], "partial":False, "violations":1, "restored":True}
+        args = ["matrix","--config",rules,"--app","Shop:123","--languages","en,fr","--sizes","large,xxxl",
+                "--appearances","light,dark","--rtl"]
+        fields.update(languages=["en","fr"], sizes=["large","xxxl"], appearances=["light","dark"], rtl=True)
+        xml = XML.fromstring(relay(args + ["--format","junit"], 2, "run_ui_matrix", fields, matrix))
+        assert xml.find("testsuite").attrib["name"] == "1. " + label
+        assert len(xml.findall("testsuite/testcase/failure")) == 1
+        out = relay(args + ["--format","json","--report-only"], 0, "run_ui_matrix", fields, matrix)
+        assert json.loads(out) == matrix
+        relay(["matrix","--fail-on-skipped"], 3, "run_ui_matrix", {}, {"partial":True, "violations":0})
+
+        route = pathlib.Path(temp, "trip.gpx")
+        route.write_text('<gpx><trkpt lat="41" lon="29"/><trkpt lat="41.1" lon="29.3"/></gpx>')
+        relay(["device","route","--gpx",route,"--params",'{"speed":12}'], 0, "device_control",
+              {"action":"route","points":[[41,29],[41.1,29.3]],"speed":12}, {"action":"route"})
     rules.write_text('{"checks":[{"rule":"unknown","id":"title"}]}')
     invoke(1, *check)
-print("volyctl check passed offline, XML, JSON, socket and exit-code tests")
+print("volyctl check, matrix and device passed offline, XML, JSON, socket and exit-code tests")
 PY

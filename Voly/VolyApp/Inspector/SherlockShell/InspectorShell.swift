@@ -8,11 +8,23 @@ import VolyProtocol
 struct InspectorShell: View {
     @Bindable var session: InspectorSession
     @State private var labState = LabPanelState()
+    @State private var palette = false
+    @State private var networkTab = NetworkPage.requests
+    @State private var studioTab = StudioPage.performance
     @State private var pane: InspectorPane
 
     init(session: InspectorSession, initialTab: DetailTab = .hierarchy) {
         self.session = session
         _pane = State(initialValue: InspectorPane(tab: initialTab))
+        #if DEBUG
+        switch UIPreviewRenderer.variant {
+        case "insights": _networkTab = State(initialValue: .insights)
+        case "simulation": _networkTab = State(initialValue: .simulate)
+        case "report": _studioTab = State(initialValue: .report)
+        case "agents": _studioTab = State(initialValue: .agents)
+        default: break
+        }
+        #endif
     }
 
     var body: some View {
@@ -40,6 +52,11 @@ struct InspectorShell: View {
             VolyTheme.hairline.frame(height: 1)
             footer
         }
+        .overlay(alignment: .top) {
+            if palette {
+                ShellCommands(session: session, pane: pane, network: $networkTab, studio: $studioTab, showing: $palette)
+            }
+        }
         .font(VolyTheme.body)
         .foregroundStyle(VolyTheme.text)
         .tint(VolyTheme.selection)
@@ -47,6 +64,11 @@ struct InspectorShell: View {
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(.dark)
         .task { session.connections.startBrowsing() }
+        .onChange(of: pane.currentTab, initial: true) { _, tab in
+            let interactive = [.network, .studio, .device, .urlTester, .lab].contains(tab)
+            session.wantsAutomaticPicking = !interactive
+            if interactive && session.state.pickModeActive { Task { await session.exitPickMode(preserveSelection: true) } }
+        }
         .onChange(of: session.state.selectedViewID) { _, newID in
             session.measurement.reset()
             session.scheduleMeasurementUpdate(
@@ -79,9 +101,13 @@ struct InspectorShell: View {
         VStack(spacing: 6) {
             ZStack {
                 InspectorTitle(node: currentNode(), fallback: appTitle)
-                    .padding(.horizontal, 64)
+                    .padding(.horizontal, 84)
                 HStack {
                     Spacer()
+                    Button("⌘K") { palette.toggle() }
+                        .buttonStyle(VolyTextButtonStyle())
+                        .help("Search commands")
+                        .keyboardShortcut("k", modifiers: .command)
                     if let node = currentNode() {
                         JumpToSourceButton(
                             nodeID: node.id,
@@ -179,8 +205,14 @@ struct InspectorShell: View {
             UserDefaultsPanel(session: session).id(session.state.activePeerID)
         case .lab:
             InspectionLabPanel(session: session, model: labState).id(session.state.activePeerID)
+        case .network:
+            NetworkPanel(session: session, page: $networkTab).id(session.state.activePeerID)
+        case .studio:
+            StudioPanel(session: session, page: $studioTab).id(session.state.activePeerID)
+        case .device:
+            DeviceControlPanel(session: session).id(session.state.activePeerID)
         case .urlTester:
-            URLTesterPanel(session: session)
+            URLTesterPanel(session: session).id(session.state.activePeerID)
         }
     }
 

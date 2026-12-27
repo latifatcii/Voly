@@ -36,6 +36,46 @@ loader lifts the hidden-API filter for that process when it attaches. An
 app that itself reflects on hidden APIs can therefore behave differently
 with the agent loaded than without. It lasts until the app exits.
 
+## Network capture on a debug emulator
+
+For an opted-in emulator the host adds `network=1`. A normal attach records
+subsequent calls. Launch capture explicitly restarts the selected debug app
+with Android's `--attach-agent-bind` and `launch=1`. The loader registers its
+observer synchronously before the UI session starts. It shares the same
+history across Android 16's two launch loader namespaces and later reconnects.
+
+- A JVMTI breakpoint on the unmodified OkHttp `RealInterceptorChain.proceed`
+  attaches an application interceptor to each supported call. This requires
+  the expected class and field names and a mutable per-call list. The fixture
+  exercises OkHttp 4.12. Each event represents one application call, including
+  any redirects and retries. Timing ends at response headers and byte counts
+  use the reported content length, with zero for unknown length.
+- Platform `HttpURLConnection` observation relies on matching response cache
+  callbacks. The agent leaves existing caches alone. Cache bypasses and
+  failures can be absent. Only OkHttp supports mocks, offline mode, delay and
+  optional JSON structure from small, already buffered responses.
+- WebView, Cronet, native sockets, other processes and calls before late
+  attachment are outside this capture. No certificates or proxy changes
+  are required.
+
+The authenticated `debugAction` command reads at most 200 events from a
+512-event ring. A missing cursor selects the latest page. `after` reads
+forward and `dropped` counts evictions. Clearing the trace invalidates
+in-flight records. Traces omit queries, headers and body values. Hosts,
+route labels and optional JSON keys may still carry identifying information.
+Rules default to one use and expire after 60 seconds. The maximum lifetime is
+300 seconds, the maximum delay is 10 seconds and test JSON is limited to
+32 KiB. `telemetry` samples process CPU, PSS and Choreographer timing on
+demand for five seconds after each request.
+
+`scripts/android-agent-test.sh` runs JVM tests on the Compose version matrix
+and exercises independent OkHttp chains without a network connection.
+`scripts/android-network-test.sh --build-only` compiles the loopback app and
+host XCTest without a device. To exercise the entire launch path on a clean
+disposable emulator, set `VOLY_ANDROID_NETWORK_TEST=1` and pass an emulator
+serial to that script. It installs and removes only `dev.voly.netfixture`
+and refuses to replace an existing copy.
+
 ## Building
 
 ```sh

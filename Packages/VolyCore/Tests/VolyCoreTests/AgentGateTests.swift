@@ -28,4 +28,13 @@ final class AgentGateTests: XCTestCase {
             AgentGate.isInjectionEnabled(environment: ["VOLY_DISABLE": "1"])
         )
     }
+
+    func test_network_gate_respects_sdk_and_per_launch_opt_out() {
+        XCTAssertTrue(AgentGate.isNetworkInjectionEnabled(environment: [:], args: []))
+        XCTAssertTrue(AgentGate.isInjectionEnabled(environment: ["VOLY_DISABLE_NETWORK": "1"]))
+        for flag in ["VOLY_DISABLE_NETWORK", "VOLY_DISABLE", "VOLY_AGENT_ENABLED"] {
+            XCTAssertFalse(AgentGate.isNetworkInjectionEnabled(environment: [flag: "1"], args: []))
+        }
+        XCTAssertFalse(AgentGate.isNetworkInjectionEnabled(environment: [:], args: ["--voly-agent-enabled"]))
+    }
 }

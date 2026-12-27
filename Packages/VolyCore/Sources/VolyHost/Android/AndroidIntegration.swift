@@ -119,6 +119,8 @@ public actor AndroidIntegration {
     private let installer: AndroidAgentInstaller
     private let now: @Sendable () -> Date
 
+    private var launching = Set<String>()
+    private var launchEpoch = [String: Int]()
     private var devices: [String: AndroidDevice] = [:]
     private var userPackages: [String: (packages: Set<String>, readAt: Date)] = [:]
     private var agents: [Key: AndroidAgentEndpoint] = [:]
@@ -178,6 +180,7 @@ public actor AndroidIntegration {
     }
 
     private func refresh(serial: String, enabled: Bool, allowsApp: @Sendable (String) -> Bool) async -> AndroidDeviceStatus {
+        let epoch = launchEpoch[serial] ?? 0
         let device: AndroidDevice
         if let known = devices[serial] {
             device = known
@@ -227,6 +230,10 @@ public actor AndroidIntegration {
             }
         }
 
+        if launching.contains(serial) || epoch != launchEpoch[serial, default: 0] {
+            return AndroidDeviceStatus(device: device, isIntegrationEnabled: true, apps: [], error: nil)
+        }
+
         // Processes that ended: free their forwarded ports.
         let alive = Set(running.map { Key(serial: serial, pid: $0.pid) })
         for (key, endpoint) in agents where key.serial == serial && !alive.contains(key) {
@@ -243,6 +250,8 @@ public actor AndroidIntegration {
             if !allowsApp(process.package) {
                 if let endpoint = agents.removeValue(forKey: key) { await installer.release(endpoint) }
                 state = .excluded
+            } else if launching.contains(serial) || epoch != launchEpoch[serial, default: 0] {
+                break
             } else if agents[key] != nil {
                 state = .inspectable
             } else if notDebuggable.contains(key) {
@@ -300,10 +309,32 @@ public actor AndroidIntegration {
 
     // MARK: - Things done to a device on request
 
+    /// Explicit opt-in only. A normal refresh must never restart an app.
+    public func captureLaunch(serial: String, package: String, pid: Int32, arguments: [String] = []) async throws {
+        let key = Key(serial: serial, pid: pid)
+        guard let device = devices[serial], device.isEmulator, agents[key]?.package == package,
+              launching.insert(serial).inserted else {
+            throw AndroidAttachError.failed("Select a running debug app on an idle emulator.")
+        }
+        launchEpoch[serial, default: 0] += 1
+        defer { launching.remove(serial); launchEpoch[serial, default: 0] += 1 }
+        let current = try await processes.runningUserApps(serial: serial, userPackages: [package])
+        guard let process = current.first(where: { $0.pid == pid && $0.package == package }) else {
+            throw AndroidAttachError.processGone
+        }
+        let endpoint = try await installer.attach(serial: serial, device: device, process: process, atLaunch: true, arguments: arguments)
+        if let previous = agents.removeValue(forKey: key) { await installer.release(previous) }
+        agents[Key(serial: serial, pid: endpoint.pid)] = endpoint
+    }
+
     /// Stop the app and start it again from its launcher activity.
     public func relaunch(serial: String, package: String) async throws {
         guard AndroidAgentInstaller.isShellSafe(package) else {
             throw AdbError.failed(command: "relaunch", detail: "unexpected package name \(package)")
+        }
+        if devices[serial]?.isEmulator == true,
+           let target = agents.first(where: { $0.key.serial == serial && $0.value.package == package }) {
+            return try await captureLaunch(serial: serial, package: package, pid: target.key.pid)
         }
         let stopped = try await adb.shell(serial, "am force-stop \(package)", timeout: 10)
         guard stopped.succeeded else { throw AdbError.failed(command: "shell am force-stop", detail: stopped.errorText) }
