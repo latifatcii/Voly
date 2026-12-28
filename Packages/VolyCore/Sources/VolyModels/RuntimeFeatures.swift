@@ -80,6 +80,10 @@ public struct LocalizationRefreshResult: Codable, Sendable, Hashable {
     /// Same source text maps to several keys with different translations.
     public let ambiguous: Int
     public let notes: [String]
+    /// Only inferred from unambiguous literal table matches. Never a user preference.
+    public var sourceLanguage: String?
+    /// Slots skipped because the app changed or removed them during the run.
+    public var skippedOnRestore: Int?
 
     public init(updated: Int, unresolved: Int, ambiguous: Int, notes: [String]) {
         self.updated = updated
@@ -94,6 +98,9 @@ public struct LocalizationState: Codable, Sendable, Hashable {
     public let developmentLanguage: String?
     /// What the app resolves to with no override.
     public let systemLanguage: String?
+    /// Locale preference in this process, which may differ from the language
+    /// selected by Bundle.main or by the application's own language picker.
+    public var preferredLanguage: String?
     public let activeOverride: String?
     public let layoutDirectionMode: LayoutDirectionMode
     /// Layout direction the key window is actually using right now.
@@ -129,6 +136,10 @@ public struct LocalizationOverrideRequest: Codable, Sendable, Hashable {
     public let layoutDirectionMode: LayoutDirectionMode
     /// Re-apply known localized strings to visible controls afterwards.
     public let refreshUI: Bool
+    /// Scope a matrix independently of a pre-existing manual override.
+    /// Older agents ignore the extra keys. The host also checks the visible UI.
+    public var transactionID: UUID?
+    public var restoring: Bool?
 
     public init(language: String?, layoutDirectionMode: LayoutDirectionMode, refreshUI: Bool) {
         self.language = language

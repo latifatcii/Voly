@@ -10,7 +10,7 @@ extension MCPToolbox {
                     ("request_headers",fieldMap("Require all named request headers with exact values. No credentials.")),
                     ("operation_name",string("Exact GraphQL operationName from a GET query or a supported small JSON body")),
                     ("response_headers",fieldMap("Safe synthetic HTTP headers. Credential and transport headers are not accepted.")),
-                    ("body",string("Synthetic JSON response (max 32 KiB)")), ("timeout",boolean("Simulate a timeout")),
+                    ("body",string("Synthetic JSON response, up to 5 MiB on large_bodies agents, otherwise 32 KiB")), ("timeout",boolean("Simulate a timeout")),
                     ("delay_ms",integer("Extra delay in milliseconds")), ("once",boolean("Use once, default true")),
                     ("ttl_seconds",integer("Expires after 1–300 seconds"))]
         let trace = [app, ("after", integer("Exclusive process event cursor")), ("limit",integer("1–200 events")),
@@ -27,11 +27,15 @@ extension MCPToolbox {
             MCPTool(name:"export_curl", title:"Copy an HTTP request as cURL", description:"Return a shell-quoted command without executing it. Sensitive fields are filtered. Other data may be private. Review before use. Requires cURL request export and network summaries.", inputSchema:schema([app,("id",integer("Event number listed in curl_ids"))],required:["id"])),
             MCPTool(name:"trace_clear", title:"Clear recorded requests", description:"Remove buffered network events.", inputSchema:schema([app]), changesApp:true),
             MCPTool(name:"capture_launch", title:"Relaunch with startup capture", description:"Restart an app and verify startup capture. Choose app, or for a running iOS app without an agent supply both bundle_id and simulator from list_apps. Refresh list_apps for the new process.",inputSchema:schema([app,("bundle_id",string("Running iOS bundle without an agent")),("simulator",string("Exact simulator UDID for bundle_id"))]),changesApp:true),
-            MCPTool(name:"mock_set", title:"Simulate an HTTP response", description:"Set one of up to 20 simultaneous routes. Identical matchers replace earlier rules. Requires network simulation permission.",inputSchema:schema([app] + rule,required:target),changesApp:true),
+            MCPTool(name:"mock_set", title:"Simulate an HTTP response", description:"Set a rule with method, host, path and status. Or clone from_id and optionally replace one json_path using value. Toggle an existing rule with rule_id and enabled. Up to 20 routes, identical matchers replace earlier rules.",inputSchema:schema([app] + rule + [
+                ("rule_id",string("Toggle a retained rule by ID")),("enabled",boolean("Suspend or resume this rule")),
+                ("from_id",integer("Use the sanitized captured JSON and same route. Add match conditions explicitly.")),
+                ("json_path",string("Existing JSON field to edit, e.g. $.items[0].title")),
+                ("value",["description":"Replacement JSON value at json_path"])] ),changesApp:true),
             MCPTool(name:"mock_clear", title:"Remove response rule", description:"Remove a single mock by rule_id, or all when omitted.",inputSchema:schema([app,("rule_id",string("One rule ID from trace_read.mocks"))]),changesApp:true),
             MCPTool(name:"throttle",title:"Simulate latency or offline",description:"Delay supported app requests or simulate offline. Zero delay and offline=false restore normal behavior.",inputSchema:schema([app,("delay_ms",integer("0–10000")),("offline",boolean("Simulate offline")),("ttl_seconds",integer("1–300"))]),changesApp:true),
             MCPTool(name:"response_contract",title:"Check a JSON contract",description:"Save, compare or forget a response schema in session memory using a visible event ID.",inputSchema:schema([app,("id",integer("Event ID")),("action",string("Operation",options:["save","compare","remove"]))],required:["id","action"]),changesApp:true),
-            MCPTool(name:"run_scenario",title:"Verify a simulated failure",description:"Install a one-shot response, optionally open a deep link, require an actual hit, wait for an element and verify saved checks. Cleans up on exit.",inputSchema:schema([app]+rule+[("url",string("Optional test deep link")),("accessibility_id",string("Expected visible stable identifier")),("expected_text",string("Require this text in the visible target after the response")),("config",["type":"object"]),("timeout_ms",integer("250–30000"))],required:target+["accessibility_id"]),changesApp:true),
+            MCPTool(name:"run_scenario",title:"Verify a simulated failure",description:"Install a one-shot response, optionally open a deep link, require an actual hit, wait for an element and verify saved checks. Cleans up on exit.",inputSchema:schema([app]+rule+[("from_id",integer("Bound source event for edited captured JSON")),("url",string("Optional test deep link")),("accessibility_id",string("Expected visible stable identifier")),("expected_text",string("Require this text in the visible target after the response")),("config",["type":"object"]),("timeout_ms",integer("250–30000"))],required:target+["accessibility_id"]),changesApp:true),
             MCPTool(name:"performance_sample",title:"Read performance counters",description:"Sample available process CPU, memory, frames and responsiveness on demand.",inputSchema:schema([app])),
             MCPTool(name:"app_console",title:"Inspect recent console output",description:"Selected process only. Sensitive lines filtered, max 100 lines. Requires separate console permission.",inputSchema:schema([app,("filter",string("Local text filter"))])),
             MCPTool(name:"create_issue_report",title:"Build a local issue report",description:"Standalone HTML with masked pixels, device information, checks and optional notes. Review before sharing.",inputSchema:schema([app,("config",["type":"object"]),("steps",string("Reproduction notes")),("mask_ids",["type":"array","items":["type":"integer"]]),("snapshot",string("Optional baseline id"))])),
@@ -112,11 +116,15 @@ extension MCPToolbox {
             }
             if name == "export_curl" {
                 guard let id = args.int("id"), id > 0 else { throw ToolError("Select a captured request ID.") }
-                let request = try await debugAction(name, ["id": .int(Int64(id))], app)
+                let meta = try await debugAction(name, ["id":.int(Int64(id)), "chunked":true], app)
+                let request = try await JSONValue.object(loadMessage(meta.objectValue ?? [:],id:Int64(id),side:"request",app:app,curl:true))
                 guard await inspector.allowsRequestExport, await inspector.allowsNetworkRead else {
                     throw ToolError("Request access was revoked.")
                 }
                 let command = try CurlCommand.render(request)
+                guard await inspector.allowsRequestExport, await inspector.allowsNetworkRead else {
+                    throw ToolError("Request access was revoked.")
+                }
                 let redacted = request["redacted"] == true
                 return .report(command, data: ["id": .int(Int64(id)), "command": .string(command), "redacted": .bool(redacted)])
             }
@@ -134,6 +142,10 @@ extension MCPToolbox {
                 input["ttl_seconds"] = .int(Int64(ttl))
             }
             let result = try await debugAction(name, input, app)
+            guard await inspector.allowsRequestExport, await inspector.allowsNetworkRead, await inspector.access == .full else {
+                if enabled { _ = try? await debugAction(name,["enabled":false],app) }
+                throw ToolError("Request access was revoked.")
+            }
             return .report(enabled ? "Capture enabled. Repeat the action and select a new request." : "Request details erased.", data: result)
         }
         if name == "trace_read" || name == "wait_for_request" || name == "response_contract" {
@@ -262,8 +274,13 @@ extension MCPToolbox {
         let required = try NetworkFields.map(args.raw["request_headers"], headers: true)
         guard args.raw["body"] == nil || args.raw["body"]?.stringValue != nil else { throw ToolError("Use a JSON string for the response body.") }
         let body = args.raw["body"]?.stringValue ?? ""
-        guard body.utf8.count <= 32768, body.isEmpty || (try? JSONValue.parse(Data(body.utf8))) != nil else {
-            throw ToolError("Supply a valid JSON response up to 32 KiB.")
+        guard body.utf8.count <= HTTPRedaction.maxBody else {
+            throw ToolError("Mock body is \(body.utf8.count) bytes. Limit is 5242880 bytes.")
+        }
+        let bytes = Data(body.utf8)
+        guard body.isEmpty || (HTTPRedaction.withinJSONBudget(bytes) &&
+            (try? JSONSerialization.jsonObject(with:bytes,options:.fragmentsAllowed)) != nil) else {
+            throw ToolError("Invalid or overly complex JSON mock body.")
         }
         let delay = args.int("delay_ms") ?? 0, ttl = args.int("ttl_seconds") ?? 60
         guard (0...10000).contains(delay), (1...300).contains(ttl) else { throw ToolError("Use 0–10000 ms and 1–300 seconds.") }
@@ -290,7 +307,7 @@ extension MCPToolbox {
             guard let paused = args.bool("paused") else { throw ToolError("Choose paused=true or false.") }
             values["paused"] = .bool(paused)
             if let inspect = args.bool("inspect_json") { values["inspect_json"] = .bool(inspect) }
-        case "mock_set": values = try Self.validatedRule(args)
+        case "mock_set": values = try await captureRule(args,app)
         case "throttle":
             let delay = args.int("delay_ms") ?? 0, ttl = args.int("ttl_seconds") ?? 60
             guard (0...10000).contains(delay), (1...300).contains(ttl) else { throw ToolError("Invalid latency or expiry.") }
@@ -317,14 +334,16 @@ extension MCPToolbox {
         case "trace_clear": break
         default: throw ToolError("Unknown network action.")
         }
-        if name == "mock_set" { try await requireMockSets(app, for: values) }
-        let result = try await debugAction(name,values,app)
+        let result: JSONValue
+        if name == "mock_set" {
+            result = try await setRule(values,app,fromCapture:args.raw["from_id"] != nil)
+        } else { result = try await debugAction(name,values,app) }
         if name == "trace_clear" { await diagnosticsState.clearMarks(peer: app.id) }
         return .report(result["message"]?.stringValue ?? "Applied to \(app.name).",data:result)
     }
 
     private func scenario(_ args:Arguments, _ app:MCPApp) async throws -> MCPToolResult {
-        var rule = try Self.validatedRule(args)
+        var rule = try await captureRule(args,app)
         guard let ruleID = rule["rule_id"], let target = args.string("accessibility_id"), !target.isEmpty else {
             throw ToolError("Provide the expected accessibility_id.")
         }
@@ -342,15 +361,15 @@ extension MCPToolbox {
         if rule["query_params"] != nil || rule["response_headers"] != nil {
             guard current["mocks"]?.arrayValue != nil else { throw ToolError("Relaunch the app with the current Voly agent to use rule sets.") }
         }
-        guard current["mocks"]?.arrayValue?.contains(where: { $0["active"] == true }) != true,
+        guard current["mocks"]?.arrayValue?.contains(where: { $0["active"] == true || $0["enabled"] == false }) != true,
               (current["mocks"]?.arrayValue != nil || current["mock"]?.objectValue == nil), current["paused"]?.boolValue != true, current["offline"] != true, (current["delay_ms"]?.intValue ?? 0) == 0 else {
-            throw ToolError("Resume capture and remove active rules and latency or offline settings first.")
+            throw ToolError("Resume capture and remove active or disabled rules and latency or offline settings first.")
         }
         rule["once"] = true
         rule["ttl_seconds"] = 45
         let result: Result<MCPToolResult,Error>
         do {
-            _ = try await debugAction("mock_set",rule,app)
+            _ = try await setRule(rule,app,fromCapture:rule["from_id"] != nil)
             if let link = args.string("url"), !link.isEmpty {
                 guard let url = URL(string:link), url.scheme != nil, await inspector.access == .full,
                       await inspector.allowsNetworkChanges, case .urlResult(true,_) = try await send(.openURL(url:url),to:app)

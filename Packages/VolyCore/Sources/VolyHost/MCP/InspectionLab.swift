@@ -166,7 +166,7 @@ extension MCPToolbox {
                 inputSchema: schema([app, ("view", integer("View #id.")), ("duration_ms", integer("250–10000, default 5000.")),
                                      ("interval_ms", integer("50–1000, default 100."))], required: ["view"])),
         MCPTool(name: "test_localizations", title: "Audit translations",
-                description: "Temporarily switch languages and audit the screen, then restore language and direction. Android recreates activities. Includes optional thumbnails.",
+                description: "Temporarily switch languages and audit the screen, then restore language and direction. Check settingsRestored and uiRestorationVerified separately. Android recreates activities. Includes optional thumbnails.",
                 inputSchema: schema([app, ("languages", ["type":"array","items":["type":"string"],"description":"Up to 24 shipped language codes. Default all (max 24)."]),
                                      ("additional_apps", ["type":"array","items":["type":"string"],"maxItems":5,"description":"Exact additional process handles from list_apps. Full write access required. At most 24 language/device pairs per run."]),
                                      ("config", matrixConfigSchema),

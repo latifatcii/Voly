@@ -20,16 +20,19 @@ public struct ScreenDescriptionRequest: Codable, Sendable, Hashable {
     /// Read what assistive technology sees inside views whose content is not
     /// made of UIKit subviews (SwiftUI, custom drawing).
     public var includeAccessibility: Bool
+    /// Ask for a bounded summary of effective UIKit traits during a matrix.
+    public var includeTraitSummary: Bool
 
     public init(
         rootID: ObjectID? = nil, maxDepth: Int? = nil, includeHidden: Bool = false,
-        checkLayout: Bool = true, includeAccessibility: Bool = true
+        checkLayout: Bool = true, includeAccessibility: Bool = true, includeTraitSummary: Bool = false
     ) {
         self.rootID = rootID
         self.maxDepth = maxDepth
         self.includeHidden = includeHidden
         self.checkLayout = checkLayout
         self.includeAccessibility = includeAccessibility
+        self.includeTraitSummary = includeTraitSummary
     }
 
     // Older hosts don't send the newer switches.
@@ -39,6 +42,7 @@ public struct ScreenDescriptionRequest: Codable, Sendable, Hashable {
         maxDepth = try container.decodeIfPresent(Int.self, forKey: .maxDepth)
         includeHidden = try container.decodeIfPresent(Bool.self, forKey: .includeHidden) ?? false
         checkLayout = try container.decodeIfPresent(Bool.self, forKey: .checkLayout) ?? true
+        includeTraitSummary = try container.decodeIfPresent(Bool.self, forKey: .includeTraitSummary) ?? false
         includeAccessibility = try container.decodeIfPresent(Bool.self, forKey: .includeAccessibility) ?? true
     }
 }
@@ -196,6 +200,27 @@ public struct AccessibilityElementDescription: Codable, Sendable, Hashable {
     }
 }
 
+/// Aggregate public UIKit observations. A hosting view's traits are not proof
+/// that every SwiftUI descendant inherited its environment.
+public struct ScreenTraitSummary: Codable, Sendable, Hashable {
+    public var rootDirection: String
+    public var windowDirection: String?
+    public var windowAppearance: String?
+    public var windowStyleOverride: String?
+    public var controllerStyleOverride: String?
+    public var declaredStyle: String?
+    public var windowForcesDirection = false
+    public var windowDirectionOverride: String?
+    public var differentDirection = 0
+    public var differentAppearance = 0
+    public var forcedLTR = 0
+    public var forcedRTL = 0
+    public var hasSwiftUIHost = false
+    public var truncated = false
+
+    public init(rootDirection: String) { self.rootDirection = rootDirection }
+}
+
 public struct ScreenDescription: Codable, Sendable, Hashable {
     public let appName: String
     public let bundleIdentifier: String?
@@ -206,6 +231,7 @@ public struct ScreenDescription: Codable, Sendable, Hashable {
     /// `light` or `dark`.
     public let appearance: String
     public let contentSizeCategory: String
+    public var traits: ScreenTraitSummary?
     /// The view controller the user is looking at.
     public let topViewController: String?
     /// One entry per window (or the single requested root).

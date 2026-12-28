@@ -116,11 +116,11 @@ public final class CommandDispatcher {
 
         case .enterPickMode:
             pick.enter()
-            return .pickModeChanged(true)
+            return .pickModeChanged(pick.isRequested)
 
         case .exitPickMode:
             pick.exit()
-            return .pickModeChanged(false)
+            return .pickModeChanged(pick.isRequested)
 
         case .selectAt(let x, let y, let sceneID):
             let id = try pick.select(at: CGPoint(x: x, y: y), sceneID: sceneID)
@@ -258,6 +258,11 @@ public final class CommandDispatcher {
     /// overlay always matches what's visible on the simulator, regardless of
     /// snapshot staleness.
     private func measureHover(anchorID: ObjectID, x: Double, y: Double, sceneID: ObjectID) -> Response {
+        // A delayed pointer sample must not draw over the app after exit.
+        // Explicit measurements in the hierarchy use .measure independently.
+        guard pick.activeSession != nil else {
+            return .measureHoverResult(otherID: nil, summary: nil)
+        }
         guard let scene = registry.object(for: sceneID) as? UIWindowScene else {
             overlay.clearMeasurement()
             return .measureHoverResult(otherID: nil, summary: nil)

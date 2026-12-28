@@ -5,7 +5,26 @@ from urllib.parse import urlsplit
 
 
 class Handler(BaseHTTPRequestHandler):
+    def synthetic(self, size):
+        start = '{"city":"İzmir","secret":"private!","padding":"'.encode()
+        end = '","last":"özgün"}'.encode()
+        body = start + b"a" * (size - len(start) - len(end)) + end
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for i in range(14):
+            self.send_header("X-Item-" + str(i), "fixture")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
+        if urlsplit(self.path).path == "/demeter":
+            size = int(self.headers.get("Content-Length", 0))
+            if size != 131072 or b'"last"' not in self.rfile.read(size):
+                self.send_error(400)
+                return
+            return self.synthetic(131072)
         if urlsplit(self.path).path != "/orders":
             self.send_error(404)
             return
@@ -22,6 +41,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        sizes = {"/search/widgets": 300270, "/search/filters": 246212, "/search/color-option-groups": 1024,
+                 "/large": 5 * 1024 * 1024}
+        if path in sizes:
+            return self.synthetic(sizes[path])
         if path not in {"/early", "/launch", "/temporary", "/async", "/ready", "/orders"}:
             self.send_error(404)
             return

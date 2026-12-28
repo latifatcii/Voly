@@ -128,6 +128,15 @@ public enum InspectorLayering {
     }
 }
 
+/// Keep missing identity distinct from having no device window. An unknown
+/// Device Hub window must not redirect input to the previous simulator.
+public enum DeviceWindowFocus: Sendable, Equatable {
+    case simulator(String)
+    case unidentifiedSimulator
+    case android
+    case none
+}
+
 /// The window Voly docks next to: the device window the user focused last,
 /// whether that is an iOS simulator or an Android emulator.
 ///
@@ -136,6 +145,42 @@ public final class DeviceWindowLocator: SimulatorLocator, @unchecked Sendable {
     private let simulator = AXSimulatorLocator()
 
     public init() {}
+
+    /// The frontmost device window and, for iOS, its UDID when identifiable.
+    /// Use the complete booted inventory, including devices without a peer.
+    /// AX may require a cross-process call, so keep this off the hover path.
+    public func focusedDevice(among devices: [SimDevice]) -> DeviceWindowFocus {
+        let hosts = SimulatorHostApp.running()
+        let pids = Set(hosts.map(\.processIdentifier))
+        let emulators = AndroidEmulatorApp.processIDs()
+        guard !pids.isEmpty || !emulators.isEmpty else { return .none }
+        return Self.focusedDevice(
+            among: devices, in: SimulatorWindowPicker.onScreenWindows(titlesFor: pids),
+            simulatorPIDs: pids, emulatorPIDs: emulators
+        ) { front in
+            let host = hosts.first { $0.processIdentifier == front.ownerPID }
+            return simulator.deviceUDID(for: front, among: devices,
+                                        deviceHub: host?.bundleIdentifier == SimulatorHostApp.deviceHubBundleIdentifier)
+        }
+    }
+
+    static func focusedDevice(
+        among devices: [SimDevice], in windows: [OnScreenWindow],
+        simulatorPIDs: Set<pid_t>, emulatorPIDs: Set<pid_t>, accessibility: (OnScreenWindow) -> String?
+    ) -> DeviceWindowFocus {
+        guard let front = frontmostDeviceWindow(
+            in: windows, simulatorPIDs: simulatorPIDs, emulatorPIDs: emulatorPIDs
+        ) else { return .none }
+        if emulatorPIDs.contains(front.ownerPID) { return .android }
+        guard !devices.isEmpty else { return .unidentifiedSimulator }
+        if let title = front.title, let id = SimulatorFocus.udid(among: devices, labels: [title]) {
+            return .simulator(id)
+        }
+        guard let id = accessibility(front), devices.contains(where: { $0.isBooted && $0.udid == id }) else {
+            return .unidentifiedSimulator
+        }
+        return .simulator(id)
+    }
 
     public func frontmostSimulatorFrame() -> CGRect? {
         let emulators = AndroidEmulatorApp.processIDs()

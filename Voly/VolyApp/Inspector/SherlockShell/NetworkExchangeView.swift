@@ -27,6 +27,11 @@ struct NetworkExchangeView: View {
     let dismiss: () -> Void
     var jump: NetworkHit? = nil
     var jumpRevision = 0
+    var metadata: [NetworkField] = []
+    var largeBodies = false
+    var pinned = false
+    var filtering = false
+    var unavailable: String?
     var filterBy: ((NetworkFilterRule) -> Void)?
     var findValue: ((String) -> Void)?
 
@@ -71,7 +76,13 @@ struct NetworkExchangeView: View {
     }
 
     private func revealMatch() {
-        guard let hit else { return }
+        guard let hit else {
+            if let field = metadata.first {
+                editing = false
+                chooseSection(field == .method ? .request : .response)
+            }
+            return
+        }
         editing = false
         showURL = hit.field == .url
         switch hit.field {
@@ -102,13 +113,22 @@ struct NetworkExchangeView: View {
                     let status = event["status"]?.intValue ?? 0
                     Text(status == 0 ? "Error" : "HTTP \(status)")
                         .foregroundStyle(status >= 400 || status == 0 ? VolyTheme.danger : VolyTheme.ok)
-                    Text("\(Int(event["duration_ms"]?.doubleValue ?? 0)) ms")
-                    Text(ByteCountFormatter.string(fromByteCount: event["bytes"]?.intValue ?? 0, countStyle: .file))
+                    Text("\(Int(event["duration_ms"]?.doubleValue ?? 0)) ms total")
+                    if let size = event["request_bytes"]?.intValue, size >= 0 {
+                        Text("↑ \(Self.bytes(size))").help("\(size) request bytes before filtering")
+                    }
+                    if let size = event["bytes"]?.intValue, size >= 0 {
+                        Text("↓ \(Self.bytes(size))").help("\(size) response bytes before filtering")
+                    }
                     Spacer()
                     if let ms = event["time_ms"]?.doubleValue {
                         Text(Date(timeIntervalSince1970: ms / 1000), style: .time)
                     }
                 }.font(VolyTheme.code(10.5)).foregroundStyle(VolyTheme.dim)
+                if let timing = NetworkTiming.breakdown(event) {
+                    Text(timing).font(VolyTheme.small).foregroundStyle(VolyTheme.dim)
+                        .help("Actual wait times are included in the total. Other time includes app and transport work.")
+                }
             }
             if showURL {
                 let address = NetworkMatchText(text: url, match: match(.url))
@@ -118,7 +138,8 @@ struct NetworkExchangeView: View {
                 else { ScrollView { address }.frame(maxHeight: 64) }
             }
             if editing, exchange != nil {
-                NetworkRequestEditor(session: session, id: id, request: request, running: running, perform: perform) {
+                NetworkRequestEditor(session: session, id: id, request: request, running: running,
+                                     limit: largeBodies ? 5 * 1024 * 1024 : 64 * 1024, perform: perform) {
                     editing = false
                 }
             } else if exchange != nil {
@@ -145,6 +166,10 @@ struct NetworkExchangeView: View {
         }
     }
 
+    private static func bytes(_ size: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: size, countStyle: .file).replacingOccurrences(of: " bytes", with: " B")
+    }
+
     private var headline: some View {
         HStack(spacing: 6) {
             Text(method).font(VolyTheme.code(11)).foregroundStyle(VolyTheme.selection).fixedSize()
@@ -156,6 +181,11 @@ struct NetworkExchangeView: View {
             }.buttonStyle(.plain).help("Show full address")
             Spacer(minLength: 0)
             if event["mocked"] == true { VolyChip(text: "MOCK", color: VolyTheme.warning) }
+            if captured && largeBodies {
+                Button { perform("network_pin", ["id": .int(id), "pinned": .bool(!pinned)]) } label: {
+                    Image(systemName: pinned ? "pin.fill" : "pin")
+                }.help(pinned ? "Unpin these details" : "Keep details until capture ends").disabled(running)
+            }
             Button {
                 NSPasteboard.general.clearContents()
                 didCopyURL = NSPasteboard.general.setString(request["url"]?.stringValue ?? NetworkAnalysis.route(event), forType: .string)
@@ -182,6 +212,7 @@ struct NetworkExchangeView: View {
                 .disabled(request["url"] == nil || request["error"] != nil || running)
             Button("Mock…") { mock(exchange) }
                 .help("Prepare a response rule for this request")
+                .disabled(response["pending"] == true || running)
         }.lineLimit(1)
     }
 
@@ -205,10 +236,13 @@ struct NetworkExchangeView: View {
                     Button("Capture details…", action: startCapture).disabled(paused || running)
                 }
                 Button("Simulate…") { mock(nil) }
+                    .disabled((captured || filtering) && problem.isEmpty)
             }
             if let error = event["error"]?.stringValue { Text(error).foregroundStyle(VolyTheme.danger) }
             if !problem.isEmpty { note(problem, color: VolyTheme.warning) }
+            else if filtering { note("Filtering sensitive values…") }
             else if captured { note("Loading request and response…") }
+            else if let unavailable { note(unavailable, color: VolyTheme.warning) }
             else if collecting { note("Repeat the action in your app. Select a new row marked with the document icon.") }
             else if paused { note("Resume recording to capture details.") }
             else { note("Only the summary is available. Start a capture and repeat the action to see headers and bodies.") }
@@ -248,6 +282,12 @@ struct NetworkExchangeView: View {
                     NetworkBodyView(raw: body, jump: match(section == .request ? .requestBody : .responseBody))
                         .id(section)
                 } else {
+                    if current["omitted"] != nil {
+                        let size = (current["original_bytes"] ?? event[section == .request ? "request_bytes" : "bytes"])?.intValue
+                        let limit = current["body_limit_bytes"]?.intValue
+                        let sizeLabel = size.flatMap { $0 >= 0 ? "\($0) B" : nil } ?? "Unknown size"
+                        note(sizeLabel + (limit.map { " · Capture limit \($0) B" } ?? ""), color: VolyTheme.warning)
+                    }
                     note(current["omitted"]?.stringValue ?? current["error"]?.stringValue ?? event["error"]?.stringValue
                          ?? (current["pending"] == true ? "Waiting for the app to read the response…" : "No body for this message."))
                     Spacer(minLength: 0)
@@ -342,7 +382,7 @@ struct NetworkExchangeView: View {
                 let initial = exchange == nil
                 exchange = value
                 if initial {
-                    if hit != nil { revealMatch() }
+                    if hit != nil || !metadata.isEmpty { revealMatch() }
                     else { chooseSection(.response) }
                 }
                 if value["response"]?["pending"] != true { break }
@@ -470,6 +510,7 @@ private struct NetworkRequestEditor: View {
     let id: Int64
     let request: JSONValue
     let running: Bool
+    let limit: Int
     let perform: (String, [String: JSONValue]) -> Void
     let dismiss: () -> Void
 
@@ -478,11 +519,12 @@ private struct NetworkRequestEditor: View {
     @State private var headers: NetworkFieldList
     @State private var payload: String
 
-    init(session: InspectorSession, id: Int64, request: JSONValue, running: Bool,
+    init(session: InspectorSession, id: Int64, request: JSONValue, running: Bool, limit: Int,
          perform: @escaping (String, [String: JSONValue]) -> Void, dismiss: @escaping () -> Void) {
         self.session = session
         self.id = id
         self.request = request
+        self.limit = limit
         self.running = running
         self.perform = perform
         self.dismiss = dismiss
@@ -503,7 +545,8 @@ private struct NetworkRequestEditor: View {
               !address.contains(where: { $0.isWhitespace }) else {
             return "Use the original scheme, host and port. Omit user info, fragments and spaces."
         }
-        if allowsBody && payload.utf8.count > 64 * 1024 { return "Limit the body to 64 KiB." }
+        if allowsBody && payload.utf8.count > limit { return "Limit the body to \(limit) B." }
+        if allowsBody, payload.isEmpty, request["omitted"] != nil { return "Original body unavailable. Enter a replacement before sending." }
         return headers.problem(header: true, mock: false)
     }
 
@@ -540,7 +583,7 @@ private struct NetworkRequestEditor: View {
                         HStack {
                             Text("Request body").font(VolyTheme.title)
                             Spacer()
-                            Text("\(payload.utf8.count) B / 64 KiB").font(VolyTheme.code(10)).foregroundStyle(VolyTheme.dim)
+                            Text("\(payload.utf8.count) B / \(limit / 1024) KiB").font(VolyTheme.code(10)).foregroundStyle(VolyTheme.dim)
                         }
                         if let omitted = request["omitted"]?.stringValue {
                             Text(omitted).font(VolyTheme.small).foregroundStyle(VolyTheme.warning)
@@ -558,5 +601,20 @@ private struct NetworkRequestEditor: View {
                     .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+enum NetworkTiming {
+    static func breakdown(_ event: JSONValue) -> String? {
+        let throttle = event["throttle_ms"]?.doubleValue ?? 0
+        let mock = event["mock_delay_ms"]?.doubleValue ?? 0
+        guard throttle > 0 || mock > 0 else { return nil }
+        var parts: [String] = []
+        if throttle > 0 { parts.append("Throttle \(Int(throttle.rounded())) ms") }
+        if mock > 0 { parts.append("Mock \(Int(mock.rounded())) ms") }
+        if let other = event["remaining_ms"]?.doubleValue {
+            parts.append("Other \(Int(other.rounded())) ms")
+        }
+        return parts.joined(separator: " · ")
     }
 }

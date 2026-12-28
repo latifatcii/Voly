@@ -10,7 +10,7 @@ public enum NetworkField: String, CaseIterable, Identifiable, Codable, Sendable 
     case query, requestHeaders, responseHeaders, requestBody, responseBody, requestType, responseType
     case operation, note, color, id, error
     public var id: String { rawValue }
-    public static let searchable: [Self] = [.url,.query,.requestHeaders,.responseHeaders,.requestBody,.responseBody,.operation]
+    public static let searchable: [Self] = [.method,.status,.url,.query,.requestHeaders,.responseHeaders,.requestBody,.responseBody,.operation]
     public var isNumeric: Bool { [.status, .duration, .requestSize, .responseSize, .port, .id].contains(self) }
     public var requiresDetails: Bool {
         [.query, .requestHeaders, .responseHeaders, .requestBody, .responseBody,
@@ -120,7 +120,7 @@ public struct NetworkFilter: Codable, Hashable, Sendable {
     }
 
     public var requiresDetails: Bool {
-        if let find, find.fields != [.url] { return true }
+        if let find, find.fields.isEmpty || !find.fields.isSubset(of: [.url,.method,.status]) { return true }
         return rules.contains { $0.enabled && $0.field.requiresDetails }
     }
 

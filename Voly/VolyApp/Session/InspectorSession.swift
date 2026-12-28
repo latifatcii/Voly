@@ -27,7 +27,14 @@ final class InspectorSession {
     private static let maxPooledConnections = 8
     /// Peers with a background connection attempt in flight.
     private var connectingPeerIDs: Set<ConnectionManager.Peer.ID> = []
-    private var pendingPickTransition: Task<Void, Never>?
+    @ObservationIgnored private var pendingPickTransition: Task<Void, Never>?
+    @ObservationIgnored private var pickingPeers: [String: UUID] = [:]
+    @ObservationIgnored private var connectionRevision = 0
+    @ObservationIgnored private var inspectorVisible = false
+    @ObservationIgnored private var poolRevision = 0
+    private var windowFocus: DeviceWindowFocus = .none
+    private var manualTarget = false
+    @ObservationIgnored private var peerDevices: [String: String] = [:]
     private var selectedPeer: ConnectionManager.Peer?
     /// Booted simulators and their per-simulator runtime integration.
     @ObservationIgnored private(set) lazy var simulators = VolySimulatorManager { [weak self] launch, capture in
@@ -76,53 +83,134 @@ final class InspectorSession {
                 self.hasAutoConnected = true
                 log.notice("auto-connecting to first discovered peer: \(peer.displayName, privacy: .public)")
                 Task { [weak self] in
-                    await self?.connect(to: peer)
+                    await self?.connect(to: peer, automatically: true)
                 }
             } else if peer.deviceUDID != nil || peer.androidSerial != nil {
-                // Every other instrumented simulator app is connected in the
-                // background, so picking a view in any of them can bring it
-                // into the inspector without a click here first.
+                // Keep other agents ready for a focus switch. Their socket
+                // staying connected does not give them control of taps.
                 Task { [weak self] in
-                    await self?.connectInBackground(peer)
+                    guard let self, self.autoConnectEnabled else { return }
+                    await self.connectInBackground(peer, discovery: true)
                 }
             }
         }
     }
 
-    /// A restart briefly removes the selected process. Do not move the
-    /// inspector to another simulator running the same app in that gap.
+    var needsDeviceSelection: Bool {
+        windowFocus == .unidentifiedSimulator && !manualTarget
+    }
+
+    private func matchesFocus(_ peer: ConnectionManager.Peer) -> Bool {
+        switch windowFocus {
+        case .simulator(let udid):
+            return (peer.deviceUDID ?? peerDevices[peer.id]) == udid
+        case .android:
+            guard let serial = peer.androidSerial else { return false }
+            let emulators = android.snapshot.devices.map(\.device).filter(\.isEmulator)
+            return emulators.count == 1 && emulators[0].serial == serial
+        case .unidentifiedSimulator, .none:
+            return false
+        }
+    }
+
     private func canAutoSelect(_ peer: ConnectionManager.Peer) -> Bool {
+        if !manualTarget, windowFocus != .none, !matchesFocus(peer) { return false }
+        // A restart reserves its device, unless the user deliberately
+        // moved to a different one in the meantime.
         guard let previous = selectedPeer, let device = previous.deviceUDID,
               let pid = previous.pid, simulators.restartingPIDs.contains(pid) else { return true }
+        if !manualTarget, matchesFocus(peer), !matchesFocus(previous) { return true }
         return peer.deviceUDID == device && peer.bundleIdentifier == previous.bundleIdentifier && peer.pid != pid
     }
 
-    func connect(to peer: ConnectionManager.Peer) async {
-        lastError = nil
-        if state.activePeerID == peer.id, client != nil { return }
-        await leaveActiveAgent()
-        selectedPeer = peer
+    /// Only a change in the front device overrides an explicit app
+    /// selection. Keep the target even if its process hasn't connected yet.
+    func followDevice(_ focus: DeviceWindowFocus) {
+        guard inspectorVisible else { return }
+        windowFocus = focus
+        manualTarget = false
+        hoverMonitor.invalidateRegion()
+        if focus == .unidentifiedSimulator {
+            // Don't show the last device's measurements while the window
+            // identity is unknown. The user can still choose an app.
+            invalidateMeasurements()
+            state.selectedViewID = nil
+        }
+        let alreadyOnDevice = selectedPeer.map(matchesFocus) == true && client != nil
+        guard autoConnectEnabled, !alreadyOnDevice, focus != .none, focus != .unidentifiedSimulator else {
+            reconcilePicking()
+            return
+        }
+        let candidates = connections.peers.filter { matchesFocus($0) && canAutoSelect($0) }
+        let previous = selectedPeer
+        if let previous, previous.deviceUDID != nil, matchesFocus(previous),
+           let pid = previous.pid, simulators.restartingPIDs.contains(pid), candidates.isEmpty {
+            reconcilePicking()
+            return
+        }
+        let peer = candidates.first { $0.bundleIdentifier == previous?.bundleIdentifier }
+            ?? candidates.first { clients[$0.id] != nil } ?? candidates.first
+        // Never display the previous phone's tree as if it belonged to an
+        // uninstrumented device, or leave a tap interceptor on that phone.
+        leaveActiveAgent()
+        reconcilePicking()
+        guard let peer else {
+            hasAutoConnected = false
+            return
+        }
+        let revision = connectionRevision
+        Task { [weak self] in
+            guard let self, self.connectionRevision == revision, self.inspectorVisible else { return }
+            await self.connect(to: peer, automatically: true)
+        }
+    }
 
-        // An agent serves one connection and drops it when another arrives,
-        // so a second attempt would cut off the first. If one is already on
-        // its way for this app (a background connect, an AI agent's
-        // request), use what it brings.
+    func connect(to peer: ConnectionManager.Peer, automatically: Bool = false) async {
+        if automatically {
+            guard autoConnectEnabled else { return }
+            guard canAutoSelect(peer) else {
+                await connectInBackground(peer)
+                return
+            }
+        } else if inspectorVisible {
+            manualTarget = true
+        }
+        lastError = nil
+        if !automatically { autoConnectEnabled = true }
+        if state.activePeerID == peer.id, client != nil {
+            reconcilePicking()
+            return
+        }
+        leaveActiveAgent()
+        selectedPeer = peer
+        reconcilePicking()
+        let revision = connectionRevision
+        state.connectionStatus = .connecting
+
+        // One socket per process. Reuse a concurrent MCP/discovery handshake.
         for _ in 0..<50 where clients[peer.id] == nil && connectingPeerIDs.contains(peer.id) {
             try? await Task.sleep(for: .milliseconds(100))
+            guard revision == connectionRevision else { return }
         }
         if let pooled = clients[peer.id] {
             await activate(pooled, peerID: peer.id)
             return
         }
-        state.connectionStatus = .connecting
-        connectingPeerIDs.insert(peer.id)
+        guard connectingPeerIDs.insert(peer.id).inserted else {
+            state.connectionStatus = .disconnected
+            return
+        }
         defer { connectingPeerIDs.remove(peer.id) }
+        let generation = poolRevision
         let client = WebSocketClient()
         do {
             try await client.connect(to: peer.endpoint, authToken: peer.token, expectedPID: peer.pid)
-            await adopt(client, peerID: peer.id)
+            await pool(client, peerID: peer.id, generation: generation)
+            guard revision == connectionRevision else { return }
+            await activate(client, peerID: peer.id)
             log.notice("connected to \(peer.displayName, privacy: .public) pid=\(peer.pid ?? -1) sim=\(peer.deviceUDID ?? "-", privacy: .public)")
         } catch {
+            guard revision == connectionRevision else { return }
             state.connectionStatus = .disconnected
             lastError = error.localizedDescription
             log.error("connect to \(peer.displayName, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
@@ -131,8 +219,12 @@ final class InspectorSession {
 
     func connectManually(host: String, port: UInt16) async {
         lastError = nil
-        await leaveActiveAgent()
+        manualTarget = true
+        leaveActiveAgent()
+        reconcilePicking()
+        let revision = connectionRevision
         state.connectionStatus = .connecting
+        let generation = poolRevision
         let client = WebSocketClient()
         let endpoint = Network.NWEndpoint.hostPort(
             host: Network.NWEndpoint.Host(host),
@@ -140,37 +232,44 @@ final class InspectorSession {
         )
         do {
             try await client.connect(to: endpoint)
-            await adopt(client, peerID: "manual:\(host):\(port)")
+            guard revision == connectionRevision else { await client.disconnect(); return }
+            let id = "manual:\(host):\(port)"
+            await pool(client, peerID: id, generation: generation)
+            guard revision == connectionRevision else { return }
+            await activate(client, peerID: id)
         } catch {
+            guard revision == connectionRevision else { return }
             state.connectionStatus = .disconnected
             lastError = error.localizedDescription
         }
     }
 
-    /// Add a freshly handshaken client to the pool and make it active.
-    private func adopt(_ client: WebSocketClient, peerID: String) async {
-        await pool(client, peerID: peerID)
-        await activate(client, peerID: peerID)
-    }
-
-    private func pool(_ client: WebSocketClient, peerID: String) async {
+    private func pool(_ client: WebSocketClient, peerID: String, generation: Int) async {
+        let device = await client.agent?.simulatorUDID
+        guard generation == poolRevision else { await client.disconnect(); return }
         if clients.count >= Self.maxPooledConnections,
            let evicted = clients.keys.first(where: { $0 != state.activePeerID }) {
-            await clients.removeValue(forKey: evicted)?.disconnect()
-            await forgetEdits(evicted)
+            pickingPeers[evicted] = nil
+            peerDevices[evicted] = nil
+            let retired = clients.removeValue(forKey: evicted)
+            Task { [weak self] in
+                await retired?.disconnect()
+                await self?.forgetEdits(evicted)
+            }
         }
+        peerDevices[peerID] = device ?? connections.peers.first { $0.id == peerID }?.deviceUDID
         clients[peerID] = client
         state.connectedPeerIDs = Set(clients.keys)
         pumpEvents(client: client, peerID: peerID)
-        // Pick mode covers every connected app, including late arrivals.
-        if state.pickModeActive { _ = try? await client.send(.enterPickMode) }
+        reconcilePicking()
     }
 
     /// Connect without taking over the inspector. The app becomes active
     /// when the user picks a view in it or clicks it in the list.
-    private func connectInBackground(_ peer: ConnectionManager.Peer) async {
+    private func connectInBackground(_ peer: ConnectionManager.Peer, discovery: Bool = false) async {
         guard clients[peer.id] == nil, connectingPeerIDs.insert(peer.id).inserted else { return }
         defer { connectingPeerIDs.remove(peer.id) }
+        let generation = poolRevision
         let client = WebSocketClient()
         do {
             try await client.connect(to: peer.endpoint, authToken: peer.token, expectedPID: peer.pid)
@@ -183,24 +282,19 @@ final class InspectorSession {
             return
         }
         log.notice("connected in background to \(peer.displayName, privacy: .public) pid=\(peer.pid ?? -1) sim=\(peer.deviceUDID ?? "-", privacy: .public)")
-        if self.client == nil, state.connectionStatus == .disconnected, canAutoSelect(peer) {
-            // Nothing is being inspected (the first connection failed or its
-            // app went away): this one takes the inspector.
+        await pool(client, peerID: peer.id, generation: generation)
+        if discovery, generation == poolRevision, autoConnectEnabled, self.client == nil,
+           state.connectionStatus == .disconnected, canAutoSelect(peer) {
             selectedPeer = peer
             hasAutoConnected = true
-            await adopt(client, peerID: peer.id)
-        } else {
-            await pool(client, peerID: peer.id)
+            await activate(client, peerID: peer.id)
         }
     }
 
     private func activate(_ client: WebSocketClient, peerID: String) async {
+        guard clients[peerID] === client else { return }
         self.client = client
-        // Pick mode is a property of the inspector, not of one app: it
-        // survives moving between apps.
-        let picking = state.pickModeActive
         state.resetForNewAgent()
-        state.pickModeActive = picking
         measurement.reset()
         lastMeasurementSummary = nil
         let agent = await client.agent
@@ -210,29 +304,30 @@ final class InspectorSession {
         state.activePeerID = peerID
         state.connectedPeerIDs = Set(clients.keys)
         state.connectionStatus = .connected
+        hoverMonitor.invalidateRegion()
+        reconcilePicking()
         await refreshHierarchy()
         guard client === self.client else { return }   // switched again meanwhile
         await refreshRuntimeState()
     }
 
-    /// Before switching apps: take Voly's selection highlight and
-    /// measurement guides off the app we stop driving. Its connection stays
-    /// in the pool, and it stays pickable if pick mode is on.
-    private func leaveActiveAgent() async {
-        guard let client else { return }
+    /// Invalidate in-flight work synchronously, before any socket awaits.
+    private func leaveActiveAgent() {
+        connectionRevision &+= 1
+        invalidateMeasurements()
+        if let client { enqueue([.clearMeasure, .clearSelection], on: client) }
         agentAccess.temporaryWriteTarget = nil
-        self.client = nil
+        client = nil
+        state.resetForNewAgent()
         state.activePeerID = nil
-        _ = try? await client.send(.clearMeasure)
-        _ = try? await client.send(.clearSelection)
+        state.connectionStatus = .disconnected
+        selectedPeer = nil
     }
 
-    /// The user picked a view in an app the inspector wasn't showing.
     private func switchActive(to client: WebSocketClient, peerID: String) async {
-        guard client !== self.client, clients[peerID] === client else { return }
-        await leaveActiveAgent()
-        selectedPeer = connections.peers.first { $0.id == peerID } ?? selectedPeer
-        log.notice("pick in \(self.selectedPeer?.displayName ?? peerID, privacy: .public) — switching the inspector to it")
+        guard client !== self.client, clients[peerID] === client, pickingPeers[peerID] != nil else { return }
+        leaveActiveAgent()
+        selectedPeer = connections.peers.first { $0.id == peerID }
         await activate(client, peerID: peerID)
     }
 
@@ -248,18 +343,17 @@ final class InspectorSession {
     }
 
     func disconnect() async {
-        hoverMonitor.stop()
-        for (id, pooled) in clients { await pooled.disconnect(); await forgetEdits(id) }
-        clients.removeAll()
-        client = nil
-        state.connectionStatus = .disconnected
-        state.resetForNewAgent()
-        state.activePeerID = nil
-        state.connectedPeerIDs = []
-        measurement.reset()
-        // Explicit disconnect disables auto-connect until next launch/toggle.
+        poolRevision &+= 1
         autoConnectEnabled = false
         hasAutoConnected = false
+        let pooled = clients
+        stopPicking()
+        leaveActiveAgent()
+        clients.removeAll()
+        peerDevices.removeAll()
+        state.connectedPeerIDs = []
+        await pendingPickTransition?.value
+        for (id, agent) in pooled { await agent.disconnect(); await forgetEdits(id) }
     }
 
     private func startFileDiscoveryLoop() {
@@ -328,8 +422,8 @@ final class InspectorSession {
     @ObservationIgnored private var constraintRevision = 0
     @ObservationIgnored private var editRefresh: Task<Void, Never>?
 
-    func select(_ id: ObjectID) async {
-        guard let client else { return }
+    func select(_ id: ObjectID, explicitRequest: Bool = false) async {
+        guard inspectorVisible || explicitRequest, let client else { return }
         selectionRevision &+= 1
         let revision = selectionRevision
         log.notice("select(\(id)) called")
@@ -357,7 +451,7 @@ final class InspectorSession {
         // Mirror the selection onto the device overlay so the user sees the
         // same view highlighted in the simulator. Fire-and-forget — the
         // highlight is cosmetic and shouldn't block selection.
-        _ = try? await client.send(.highlight(objectID: id))
+        enqueue([.highlight(objectID: id)], on: client)
         guard self.client === client, selectionRevision == revision else { return }
         await loadProperties(for: id)
         guard self.client === client, selectionRevision == revision else { return }
@@ -431,60 +525,110 @@ final class InspectorSession {
         }
     }
 
-    /// Enter Pick mode: the agent puts up the greedy blue overlay on the sim,
-    /// and the Mac-side hover monitor starts driving live measurements against
-    /// whatever view is selected. If Accessibility isn't granted, the hover
-    /// monitor fails silently — clicking still works, just no hover measure.
-    ///
-    /// Pick mode is switched on in *every* connected app, not just the one
-    /// being inspected: clicking a view in any simulator selects it, and if
-    /// it belongs to another app the inspector switches to that app.
-    ///
-    /// - Parameter announceMissingAccessibility: false when pick mode comes
-    ///   on by itself (showing the inspector), so that never nags.
+    // MARK: - Interactive overlays
+
+    @ObservationIgnored private var pickRevision = 0
+
+    func inspectorDidShow() {
+        inspectorVisible = true
+    }
+
+    func inspectorDidHide() {
+        inspectorVisible = false
+        windowFocus = .none
+        manualTarget = false
+        stopPicking()
+    }
+
     func enterPickMode(announceMissingAccessibility: Bool = true) async {
-        await pickTransition { [self] in
-            guard !state.pickModeActive else { return }
-            _ = hoverMonitor.start(announceIfUntrusted: announceMissingAccessibility)
-            state.pickModeActive = true
-            for pooled in clients.values {
-                _ = try? await pooled.send(.enterPickMode)
-            }
+        guard inspectorVisible, !state.pickModeActive else { return }
+        if announceMissingAccessibility, needsDeviceSelection, client != nil {
+            manualTarget = true
         }
+        pendingMeasurementTask?.cancel()
+        state.pickModeActive = true
+        reconcilePicking()
+        _ = hoverMonitor.start(announceIfUntrusted: announceMissingAccessibility)
+        await pendingPickTransition?.value
     }
 
     func exitPickMode(preserveSelection: Bool = false) async {
-        await pickTransition { [self] in
-            guard state.pickModeActive else { return }
-            hoverMonitor.stop()
-            state.pickModeActive = false
-            for pooled in clients.values {
-                _ = try? await pooled.send(.exitPickMode)
-                _ = try? await pooled.send(.clearMeasure)
-            }
-            measurement.reset()
-            lastMeasurementSummary = nil
-            if preserveSelection {
-                // Interactive panels need taps and screenshots free of highlights,
-                // while Lab still needs the selected view ID for its checks.
-                _ = try? await client?.send(.clearSelection)
+        stopPicking(preserveSelection: preserveSelection)
+        await pendingPickTransition?.value
+    }
+
+    /// Queuing is serialized, replies are not. A suspended background app
+    /// must never hold up delivery of exit to any other app.
+    private func enqueue(_ commands: [Command], on client: WebSocketClient, entry: UUID? = nil) {
+        let previous = pendingPickTransition
+        pendingPickTransition = Task {
+            await previous?.value
+            await client.submitOverlay(commands, entry: entry)
+        }
+    }
+
+    private func invalidateMeasurements() {
+        selectionRevision &+= 1
+        pendingMeasurementTask?.cancel()
+        hoverMonitor.invalidateRegion()
+        measurement.reset()
+        lastMeasurementSummary = nil
+    }
+
+    private func stopPicking(preserveSelection: Bool = false) {
+        pickRevision &+= 1
+        state.pickModeActive = false
+        hoverMonitor.stop()
+        invalidateMeasurements()
+        // The flag can already be false after Esc or a tab change.
+        // Erase highlights on every connection, including background ones.
+        reconcilePicking(eraseAll: true)
+        if !preserveSelection {
+            state.selectedViewID = nil
+            state.sourceLookup = .idle
+        }
+    }
+
+    private func reconcilePicking(eraseAll: Bool = false) {
+        for (id, pooled) in clients {
+            // Click-to-switch stays local to the chosen device. A manual
+            // connection may have no simulator identity at all.
+            let eligible: Bool
+            if manualTarget || windowFocus == .none {
+                eligible = pooled === client
+            } else if case .simulator(let udid) = windowFocus {
+                eligible = peerDevices[id] == udid
             } else {
-                await clearSelection()
+                eligible = windowFocus == .android && isActiveAgentAndroid && pooled === client
+            }
+            if inspectorVisible && state.pickModeActive && eligible {
+                if pickingPeers[id] == nil {
+                    let entry = UUID()
+                    pickingPeers[id] = entry
+                    enqueue([.enterPickMode], on: pooled, entry: entry)
+                }
+            } else if pickingPeers.removeValue(forKey: id) != nil || eraseAll {
+                enqueue([.exitPickMode, .clearMeasure, .clearSelection], on: pooled)
             }
         }
     }
 
-    /// Entering and leaving pick mode each talk to every connected app. Run
-    /// them strictly one after another, so a quick hide-then-show can't
-    /// leave some apps in pick mode and others out of it.
-    private func pickTransition(_ body: @escaping @MainActor () async -> Void) async {
-        let previous = pendingPickTransition
-        let task = Task { @MainActor in
-            await previous?.value
-            await body()
+    var canMeasureHover: Bool {
+        guard inspectorVisible, state.pickModeActive, let peer = state.activePeerID else { return false }
+        guard pickingPeers[peer] != nil else { return false }
+        // An explicit app selection can differ from the front window. Never
+        // map that window's pointer coordinates into another device.
+        switch windowFocus {
+        case .simulator(let udid): return activeSimulatorUDID == udid
+        case .android: return isActiveAgentAndroid && selectedPeer.map(matchesFocus) == true
+        case .unidentifiedSimulator, .none: return false
         }
-        pendingPickTransition = task
-        await task.value
+    }
+
+    func clearHoverMeasurement() {
+        measurement.hoverID = nil
+        lastMeasurementSummary = nil
+        if canMeasureHover, let client { enqueue([.clearMeasure], on: client) }
     }
 
     /// Live hit-test + measurement + draw on the agent, in one round-trip.
@@ -502,7 +646,7 @@ final class InspectorSession {
         y: Double,
         sceneID: ObjectID
     ) async -> (otherID: ObjectID?, summary: MeasurementSummary?) {
-        guard let client else { return (nil, nil) }
+        guard canMeasureHover, let client else { return (nil, nil) }
         do {
             let response = try await client.send(.measureHover(
                 anchorID: anchor, x: x, y: y, sceneID: sceneID))
@@ -519,7 +663,7 @@ final class InspectorSession {
         selectionRevision &+= 1
         state.selectedViewID = nil
         state.sourceLookup = .idle
-        _ = try? await client?.send(.clearSelection)
+        if let client { enqueue([.clearSelection], on: client) }
     }
 
     private var defaultsRequest = 0
@@ -584,16 +728,17 @@ final class InspectorSession {
     /// agent with live frames, so double-running this would redraw using
     /// stale snapshot frames.
     func scheduleMeasurementUpdate(anchor: ObjectID?, other: ObjectID?) {
-        if state.pickModeActive { return }
+        guard inspectorVisible, !state.pickModeActive, let client else { return }
         pendingMeasurementTask?.cancel()
         pendingMeasurementTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(16))
-            if Task.isCancelled { return }
-            await self?.performMeasurementUpdate(anchor: anchor, other: other)
+            guard !Task.isCancelled, let self, self.inspectorVisible, self.client === client,
+                  !self.state.pickModeActive else { return }
+            self.performMeasurementUpdate(anchor: anchor, other: other)
         }
     }
 
-    private func performMeasurementUpdate(anchor: ObjectID?, other: ObjectID?) async {
+    private func performMeasurementUpdate(anchor: ObjectID?, other: ObjectID?) {
         guard let client else {
             log.info("performMeasurementUpdate: no client")
             return
@@ -603,7 +748,7 @@ final class InspectorSession {
         guard let anchor, let other else {
             log.info("performMeasurementUpdate: anchor=\(anchor.map(String.init) ?? "nil") other=\(other.map(String.init) ?? "nil") → clearMeasure")
             lastMeasurementSummary = nil
-            _ = try? await client.send(.clearMeasure)
+            enqueue([.clearMeasure], on: client)
             return
         }
 
@@ -611,7 +756,7 @@ final class InspectorSession {
               let otherNode  = state.findNode(id: other) else {
             log.info("performMeasurementUpdate: findNode failed (anchor=\(anchor) other=\(other)) — snapshot stale?")
             lastMeasurementSummary = nil
-            _ = try? await client.send(.clearMeasure)
+            enqueue([.clearMeasure], on: client)
             return
         }
 
@@ -625,7 +770,7 @@ final class InspectorSession {
             lastMeasurementSummary = sharedWindow
                 ? nil  // NaN / zero-size / other degenerate — hide the badge
                 : MeasurementSummary(kind: .crossWindow, horizontal: nil, vertical: nil)
-            _ = try? await client.send(.clearMeasure)
+            enqueue([.clearMeasure], on: client)
             return
         }
         let aFrame = (anchorNode.windowFrame ?? anchorNode.frame).cg
@@ -635,12 +780,12 @@ final class InspectorSession {
         // sameView → header shows "same view", no on-simulator guides needed.
         if overlay.summary.kind == .sameView {
             lastMeasurementSummary = overlay.summary
-            _ = try? await client.send(.clearMeasure)
+            enqueue([.clearMeasure], on: client)
             return
         }
 
         lastMeasurementSummary = overlay.summary
-        _ = try? await client.send(.measure(overlay: overlay))
+        enqueue([.measure(overlay: overlay)], on: client)
     }
 
     // MARK: - Runtime features
@@ -917,6 +1062,7 @@ final class InspectorSession {
     /// Select a view on someone else's behalf, switching the inspector to
     /// its app first.
     func select(_ id: ObjectID, inPeer peerID: String) async throws {
+        let revision = pickRevision
         if state.activePeerID != peerID {
             guard let peer = connections.peers.first(where: { $0.id == peerID }) else {
                 throw WebSocketClient.ClientError.notConnected
@@ -924,7 +1070,10 @@ final class InspectorSession {
             await connect(to: peer)
             guard state.activePeerID == peerID else { throw WebSocketClient.ClientError.notConnected }
         }
-        await select(id)
+        // MCP select_view can deliberately highlight even while hidden,
+        // but a request begun before hide must not repaint afterwards.
+        guard pickRevision == revision else { throw CancellationError() }
+        await select(id, explicitRequest: true)
     }
 
     // MARK: - Events
@@ -932,14 +1081,23 @@ final class InspectorSession {
     private func pumpEvents(client: WebSocketClient, peerID: String) {
         Task { @MainActor [weak self] in
             log.info("pumpEvents: started for \(peerID, privacy: .public)")
-            for await event in client.events {
+            for await incoming in client.events {
                 guard let self else { return }
+                guard self.clients[peerID] === client else { continue }
+                let event = incoming.event
+                switch event {
+                case .selectionChanged, .hoverTarget:
+                    guard let entry = incoming.pickSession, self.pickingPeers[peerID] == entry else { continue }
+                default: break
+                }
                 if client !== self.client {
                     // A background app only speaks up for one thing: the user
                     // picked a view in it. That means "inspect this app now".
                     guard case .selectionChanged(let id) = event else { continue }
                     await self.switchActive(to: client, peerID: peerID)
-                    if client === self.client { await self.select(id) }
+                    if client === self.client, incoming.pickSession == self.pickingPeers[peerID] {
+                        await self.select(id)
+                    }
                     continue
                 }
                 log.notice("event received: \(String(describing: event), privacy: .public)")
@@ -957,6 +1115,7 @@ final class InspectorSession {
                 case .connectionWarning(let message):
                     self.lastError = message
                 case .hoverTarget(let id):
+                    guard self.canMeasureHover else { continue }
                     self.measurement.hoverID = id
                 }
             }
@@ -966,15 +1125,19 @@ final class InspectorSession {
             guard let self else { return }
             if self.clients[peerID] === client {
                 self.clients[peerID] = nil
+                self.peerDevices[peerID] = nil
+                self.pickingPeers[peerID] = nil
                 await self.forgetEdits(peerID)
             }
             self.state.connectedPeerIDs = Set(self.clients.keys)
             guard client === self.client else { return }
-            self.hoverMonitor.stop()
+            self.connectionRevision &+= 1
+            self.invalidateMeasurements()
             self.client = nil
             self.state.connectionStatus = .disconnected
             self.state.resetForNewAgent()
             self.state.activePeerID = nil
+            self.reconcilePicking()
             self.hasAutoConnected = false
             self.lastError = nil
             // A new peer may have already been announced while we were still
@@ -993,7 +1156,7 @@ final class InspectorSession {
                     self.hasAutoConnected = true
                     log.notice("pumpEvents: reconnecting to known peer \(next.displayName, privacy: .public)")
                     Task { [weak self] in
-                        await self?.connect(to: next)
+                        await self?.connect(to: next, automatically: true)
                     }
                 }
             }

@@ -36,35 +36,65 @@ public final class VolyLocalizationManager {
     }
     private var windowDirections: [ObjectIdentifier: WindowDirection] = [:]
     private var lastRefresh: LocalizationRefreshResult?
-    /// Languages whose strings may currently be on screen: the app's own
-    /// resolution plus every override applied this session.
-    private var displayedLanguages: Set<String> = []
-    /// Refreshed text keeps the styling of the text it replaces.
-    private let texts: TextStyleKeeper
+    /// Only keep table-backed text actually written by Voly. Controls can be
+    /// recycled while a test runs, so identity alone is not proof of ownership.
+    private struct Slot: Hashable {
+        let object: ObjectIdentifier
+        let property: String
+    }
+    private struct Edit {
+        weak var owner: AnyObject?
+        let original: String
+        var applied: String
+    }
+    private struct Journal {
+        var edits: [Slot: Edit] = [:]
+        var index: LocalizedStringIndex?
+        var sourceLanguage: String?
+    }
+    private var manual = Journal()
+    private var transaction = Journal()
+    private var transactionID: UUID?
+    private let texts = TextStyleKeeper()
+    private let store: LocalizationOverrideStore
+    private let bundles: () -> [Bundle]
+    private let windows: () -> [UIWindow]
 
     public init() {
-        self.texts = TextStyleKeeper()
+        self.store = LocalizationHooks.store
+        self.bundles = Self.appBundles
+        self.windows = Self.appWindows
+    }
+
+    /// Use an isolated set of real windows and localized resources in tests.
+    init(bundle: Bundle, window: UIWindow) {
+        store = LocalizationOverrideStore(appRoot: bundle.bundlePath)
+        bundles = { [bundle] }
+        windows = { [weak window] in [window].compactMap { $0 } }
     }
 
     // MARK: - State
 
     public func state() -> LocalizationState {
-        LocalizationState(
-            available: Self.availableLanguages(),
+        let visible = VolyNavigationController.visibleAppView ?? windows().first?.rootViewController?.viewIfLoaded
+            ?? windows().first
+        var state = LocalizationState(
+            available: availableLanguages(),
             developmentLanguage: Bundle.main.developmentLocalization,
             systemLanguage: Bundle.main.preferredLocalizations.first,
-            activeOverride: LocalizationHooks.store.language,
+            activeOverride: store.language,
             layoutDirectionMode: layoutDirectionMode,
-            isLayoutRightToLeft: (VolyNavigationController.visibleAppView ?? Self.appWindows().first)?
-                .effectiveUserInterfaceLayoutDirection == .rightToLeft,
+            isLayoutRightToLeft: visible?.effectiveUserInterfaceLayoutDirection == .rightToLeft,
             interceptedLookups: LocalizationHooks.intercepted.withLock { $0 },
             lastRefresh: lastRefresh
         )
+        state.preferredLanguage = Locale.preferredLanguages.first
+        return state
     }
 
-    private static func availableLanguages() -> [LocalizationLanguage] {
+    private func availableLanguages() -> [LocalizationLanguage] {
         var codes = Set<String>()
-        for bundle in appBundles() {
+        for bundle in bundles() {
             codes.formUnion(bundle.localizations.filter { $0 != "Base" })
         }
         let english = Locale(identifier: "en")
@@ -89,25 +119,34 @@ public final class VolyLocalizationManager {
 
     public func apply(_ request: LocalizationOverrideRequest) throws -> LocalizationState {
         if let language = request.language {
-            guard Self.availableLanguages().contains(where: { $0.code == language }) else {
+            guard availableLanguages().contains(where: { $0.code == language }) else {
                 throw InspectorError.invalidCommand("The app ships no '\(language)' localization.")
             }
-            LocalizationHooks.installIfNeeded()
+            if store === LocalizationHooks.store { LocalizationHooks.installIfNeeded() }
         }
-        if displayedLanguages.isEmpty, let system = Bundle.main.preferredLocalizations.first {
-            displayedLanguages.insert(system)
+        if request.restoring == true {
+            guard let id = request.transactionID, id == transactionID else {
+                throw InspectorError.invalidCommand("This language test is no longer active. No settings were overwritten.")
+            }
+        } else if request.transactionID != transactionID {
+            transaction = Journal()
+            transactionID = request.transactionID
         }
-        let previous = LocalizationHooks.store.language
-        if let previous { displayedLanguages.insert(previous) }
-
-        LocalizationHooks.store.setLanguage(request.language)
+        let previous = store.language
+        store.setLanguage(request.language)
         // Explicit RTL/LTR also applies when retaining the system language.
         layoutDirectionMode = request.language == nil && request.layoutDirectionMode == .followLanguage
             ? .system : request.layoutDirectionMode
         applyLayoutDirection()
         log.notice("localization override → \(request.language ?? "none", privacy: .public), layout \(self.layoutDirectionMode.rawValue, privacy: .public)")
 
-        lastRefresh = request.refreshUI && (previous != nil || request.language != nil) ? refreshVisibleUI() : nil
+        let restoring = request.restoring == true || (request.transactionID == nil && request.language == nil)
+        lastRefresh = request.refreshUI && (previous != nil || request.language != nil || restoring)
+            ? refreshVisibleUI(restoring: restoring) : nil
+        if restoring {
+            if request.transactionID == nil { manual = Journal() }
+            else { transaction = Journal(); transactionID = nil }
+        }
         NotificationCenter.default.post(
             name: Self.didChangeNotification,
             object: nil,
@@ -135,7 +174,7 @@ public final class VolyLocalizationManager {
         case .rightToLeft:
             direction = .rightToLeft
         case .followLanguage:
-            direction = LocalizationHooks.store.language.map {
+            direction = store.language.map {
                 Locale.Language(identifier: $0).characterDirection == .rightToLeft ? .rightToLeft : .leftToRight
             }
         }
@@ -153,7 +192,7 @@ public final class VolyLocalizationManager {
             return
         }
         windowDirections = windowDirections.filter { $0.value.window != nil }
-        for window in Self.appWindows() {
+        for window in windows() {
             let key = ObjectIdentifier(window)
             let current = window.traitOverrides.contains(UITraitLayoutDirection.self)
                 ? window.traitOverrides.layoutDirection : nil
@@ -161,6 +200,8 @@ public final class VolyLocalizationManager {
                 saved.applied = direction
                 windowDirections[key] = saved
             } else {
+                // Respect an explicit app override, including one changed mid-run.
+                guard current == nil else { continue }
                 windowDirections[key] = WindowDirection(window: window, original: current, applied: direction)
             }
             window.traitOverrides.layoutDirection = direction
@@ -187,36 +228,71 @@ public final class VolyLocalizationManager {
     /// Re-resolve text that provably came from a localization table, in
     /// every loaded screen. Never rebuilds views, never loads a view that
     /// isn't loaded yet, and never writes to editable text.
-    private func refreshVisibleUI() -> LocalizationRefreshResult {
-        var index = LocalizedStringIndex()
-        let bundles = Self.appBundles()
+    private func refreshVisibleUI(restoring: Bool = false) -> LocalizationRefreshResult {
+        // Move the journal out rather than copying its dictionary for every edit.
+        var journal = Journal()
+        if transactionID == nil { swap(&journal, &manual) }
+        else { swap(&journal, &transaction) }
+        defer {
+            if transactionID == nil { manual = journal }
+            else { transaction = journal }
+        }
+        let sourceBundles = bundles()
         var bundlesByPath: [String: Bundle] = [:]
-        // Index every language that may be on screen, plus the target, so a
-        // second refresh is a no-op instead of "unresolved".
-        var languages = displayedLanguages
-        if let active = LocalizationHooks.store.language { languages.insert(active) }
-        if let system = Bundle.main.preferredLocalizations.first { languages.insert(system) }
-        for bundle in bundles {
-            bundlesByPath[bundle.bundlePath] = bundle
-            // Frameworks and resource bundles can have a different preferred
-            // language or development language from the main executable.
-            var sources = languages.union(bundle.preferredLocalizations)
-            if let development = bundle.developmentLocalization { sources.insert(development) }
-            var names = Set(sources.flatMap { LocalizationOverrideStore.candidates(in: bundle.localizations, for: $0) })
-            if bundle.localizations.contains("Base") { names.insert("Base") }
-            for name in names {
-                for (table, strings) in LocalizedStringIndex.tables(in: bundle, localization: name) {
-                    index.add(strings: strings, table: table, bundlePath: bundle.bundlePath)
+        for bundle in sourceBundles { bundlesByPath[bundle.bundlePath] = bundle }
+        if !restoring && journal.index == nil {
+            // The app may have selected its own language independently of
+            // Bundle.preferredLocalizations. Retain only keys for loaded UI,
+            // and reuse them across variants. Never inspect editable values.
+            journal.edits = journal.edits.filter { $0.value.owner != nil }
+            var candidates = Set(journal.edits.values.map(\.original))
+            visitText { _, _, text in
+                if let text, !text.isEmpty, text.utf8.count <= 4096, candidates.count < 5000 { candidates.insert(text) }
+                return nil
+            }
+            var index = LocalizedStringIndex()
+            var languages = [String: Set<String>]()
+            for (path, bundle) in bundlesByPath where !candidates.isEmpty {
+                for language in bundle.localizations {
+                    for (table, strings) in LocalizedStringIndex.tables(in: bundle, localization: language) {
+                        let relevant = strings.filter { candidates.contains($0.value) || candidates.contains($0.key) }
+                        for value in relevant.values where language != "Base" && candidates.contains(value) {
+                            languages[value, default: []].insert(language)
+                        }
+                        index.add(strings: relevant, table: table, bundlePath: path)
+                    }
                 }
             }
+            let unique = Set(languages.values.compactMap { $0.count == 1 ? $0.first : nil })
+            journal.sourceLanguage = unique.count == 1 ? unique.first : nil
+            journal.index = index
         }
-
         var counts = Counts()
-        func translate(_ text: String?) -> String? {
-            guard let text, !text.isEmpty else { return nil }
-            let resolution = index.resolve(text) { entry in
+        var skipped = 0
+        var notes = [String]()
+        let index = journal.index ?? LocalizedStringIndex()
+        visitText { owner, property, value in
+            let slot = Slot(object: ObjectIdentifier(owner), property: property)
+            let saved = journal.edits[slot]
+            if restoring {
+                guard let edit = journal.edits.removeValue(forKey: slot), edit.owner === owner,
+                      value != edit.original else { return nil }
+                guard value == edit.applied else { skipped += 1; return nil }
+                counts.updated += 1
+                return edit.original
+            }
+            guard let text = value, !text.isEmpty else { return nil }
+            if let saved, saved.owner !== owner || text != saved.applied {
+                // Another update took ownership of this property.
+                counts.unresolved += 1
+                return nil
+            }
+            // Always resolve the original key. A translation may collide with
+            // another key even when the original value was unambiguous.
+            let original = saved?.original ?? text
+            let resolution = index.resolve(original) { entry in
                 guard let bundle = bundlesByPath[entry.bundlePath] else { return nil }
-                let targets = LocalizationHooks.store.language == nil ? [bundle] : LocalizationHooks.store.overrideBundles(for: bundle)
+                let targets = store.language == nil ? [bundle] : store.overrideBundles(for: bundle)
                 let missing = LocalizationHooks.missing as String
                 for target in targets {
                     let value = target.localizedString(forKey: entry.key, value: missing, table: entry.table)
@@ -227,44 +303,51 @@ public final class VolyLocalizationManager {
             switch resolution {
             case .unknown:
                 counts.unresolved += 1
-                return nil
             case .ambiguous:
                 counts.ambiguous += 1
-                return nil
             case .translated(let new):
                 guard new != text else { return nil }
+                guard journal.edits.count < 5000 || saved != nil else { counts.unresolved += 1; return nil }
+                journal.edits[slot] = Edit(owner: owner, original: original, applied: new)
                 counts.updated += 1
                 return new
             }
+            return nil
         }
-
-        var notes: [String] = []
-        if index.isEmpty {
-            notes.append("No .strings tables found in the app bundle; nothing can be refreshed in place.")
+        if restoring {
+            skipped += journal.edits.values.filter { $0.owner != nil }.count
+            if skipped > 0 { notes.append("App changes were preserved. Some edited controls could not be restored.") }
         } else {
-            var visited = Set<ObjectIdentifier>()
-            for window in Self.appWindows() {
-                if let root = window.rootViewController {
-                    refresh(controller: root, visited: &visited, translate: translate)
-                }
-                refresh(view: window, visited: &visited, translate: translate)
-                window.setNeedsLayout()
-            }
-            if counts.unresolved > 0 {
-                notes.append("Unmatched text was left intact. Check for missing translations, server text, formatting or SwiftUI views that need rebuilding.")
-            }
+            if index.isEmpty { notes.append("No matching .strings entries for the loaded controls.") }
+            if counts.unresolved > 0 { notes.append("Unmatched text was left intact. Check for missing translations, server text, formatting or SwiftUI views that need rebuilding.") }
             if counts.ambiguous > 0 { notes.append("Multiple keys matched the same text without a single confirmed translation.") }
         }
-        log.notice("localization refresh: \(counts.updated) updated, \(counts.unresolved) unresolved, \(counts.ambiguous) ambiguous")
-        return LocalizationRefreshResult(
-            updated: counts.updated, unresolved: counts.unresolved, ambiguous: counts.ambiguous, notes: notes
-        )
+        var result = LocalizationRefreshResult(updated: counts.updated, unresolved: counts.unresolved,
+                                                ambiguous: counts.ambiguous, notes: notes)
+        result.sourceLanguage = journal.sourceLanguage
+        if restoring { result.skippedOnRestore = skipped }
+        // Refresh the source index when manually rebuilding or navigating.
+        if transactionID == nil { journal.index = nil }
+        return result
+    }
+
+    private typealias Translation = (AnyObject, String, String?) -> String?
+
+    private func visitText(_ translate: Translation) {
+        var visited = Set<ObjectIdentifier>()
+        for window in windows() {
+            if let root = window.rootViewController {
+                refresh(controller: root, visited: &visited, translate: translate)
+            }
+            refresh(view: window, visited: &visited, translate: translate)
+            window.setNeedsLayout()
+        }
     }
 
     private func refresh(
         controller: UIViewController,
         visited: inout Set<ObjectIdentifier>,
-        translate: (String?) -> String?
+        translate: Translation
     ) {
         // Screens that are loaded but not in the window right now — lower in
         // a navigation stack, another tab, under a sheet — would otherwise
@@ -272,22 +355,22 @@ public final class VolyLocalizationManager {
         if controller.isViewLoaded {
             refresh(view: controller.view, visited: &visited, translate: translate)
         }
-        if let new = translate(controller.title) { controller.title = new }
+        if let new = translate(controller, "title", controller.title) { controller.title = new }
         let item = controller.navigationItem
-        if let new = translate(item.title) { item.title = new }
-        if let new = translate(item.prompt) { item.prompt = new }
-        if let new = translate(item.backButtonTitle) { item.backButtonTitle = new }
+        if let new = translate(item, "title", item.title) { item.title = new }
+        if let new = translate(item, "prompt", item.prompt) { item.prompt = new }
+        if let new = translate(item, "backButtonTitle", item.backButtonTitle) { item.backButtonTitle = new }
         let barItems = (item.leftBarButtonItems ?? []) + (item.rightBarButtonItems ?? [])
             + (controller.toolbarItems ?? [])
         for barItem in barItems {
-            if let new = translate(barItem.title) { barItem.title = new }
+            if let new = translate(barItem, "title", barItem.title) { barItem.title = new }
         }
-        if controller.parent is UITabBarController, let new = translate(controller.tabBarItem.title) {
+        if controller.parent is UITabBarController, let new = translate(controller.tabBarItem, "title", controller.tabBarItem.title) {
             controller.tabBarItem.title = new
         }
         if let search = item.searchController?.searchBar {
-            if let new = translate(search.placeholder) { search.placeholder = new }
-            if let new = translate(search.prompt) { search.prompt = new }
+            if let new = translate(search, "placeholder", search.placeholder) { search.placeholder = new }
+            if let new = translate(search, "prompt", search.prompt) { search.prompt = new }
         }
         for child in controller.children {
             refresh(controller: child, visited: &visited, translate: translate)
@@ -297,7 +380,7 @@ public final class VolyLocalizationManager {
         }
     }
 
-    private func refresh(view: UIView, visited: inout Set<ObjectIdentifier>, translate: (String?) -> String?) {
+    private func refresh(view: UIView, visited: inout Set<ObjectIdentifier>, translate: Translation) {
         guard !view.isVolyOverlay, visited.insert(ObjectIdentifier(view)).inserted else { return }
         switch view {
         case is UINavigationBar, is UITabBar, is UIToolbar:
@@ -308,20 +391,20 @@ public final class VolyLocalizationManager {
             return
         case let field as UITextField:
             // Placeholder only — `text` is the user's input.
-            if let new = translate(field.placeholder), !texts.setText(new, property: "placeholder", on: field) {
+            if let new = translate(field, "placeholder", field.placeholder), !texts.setText(new, property: "placeholder", on: field) {
                 field.placeholder = new
             }
             return
         case let segmented as UISegmentedControl:
             for segment in 0..<segmented.numberOfSegments {
-                if let new = translate(segmented.titleForSegment(at: segment)) {
+                if let new = translate(segmented, "segment.\(segment)", segmented.titleForSegment(at: segment)) {
                     segmented.setTitle(new, forSegmentAt: segment)
                 }
             }
             return
         case let textView as UITextView:
             if !textView.isEditable, Self.hasUniformAttributes(textView.attributedText),
-               let new = translate(textView.text), !texts.setText(new, property: "text", on: textView) {
+               let new = translate(textView, "text", textView.text), !texts.setText(new, property: "text", on: textView) {
                 textView.text = new
             }
             return
@@ -329,7 +412,7 @@ public final class VolyLocalizationManager {
             // A translation replaces the whole string, which would flatten a
             // multi-run attributed string, so those are left alone. A single
             // run keeps its styling (line height, letter spacing, …).
-            if Self.hasUniformAttributes(label.attributedText), let new = translate(label.text),
+            if Self.hasUniformAttributes(label.attributedText), let new = translate(label, "text", label.text),
                !texts.setText(new, property: "text", on: label) {
                 label.text = new
             }
@@ -342,15 +425,15 @@ public final class VolyLocalizationManager {
         }
     }
 
-    private func refresh(button: UIButton, translate: (String?) -> String?) {
+    private func refresh(button: UIButton, translate: Translation) {
         if var configuration = button.configuration {
             var changed = false
             // Assigning `title` would drop the attributes of an attributed title.
-            if let new = translate(configuration.title) {
+            if let new = translate(button, "title", configuration.title) {
                 TextStyleKeeper.setTitle(new, in: &configuration)
                 changed = true
             }
-            if let new = translate(configuration.subtitle) {
+            if let new = translate(button, "subtitle", configuration.subtitle) {
                 TextStyleKeeper.setSubtitle(new, in: &configuration)
                 changed = true
             }
@@ -358,13 +441,13 @@ public final class VolyLocalizationManager {
             return
         }
         let normal = button.title(for: .normal)
-        if let new = translate(normal) { button.setTitle(new, for: .normal) }
         for state in [UIControl.State.highlighted, .selected, .disabled] {
             // `title(for:)` falls back to the normal title; only rewrite
             // states the app set explicitly.
             let title = button.title(for: state)
-            if title != normal, let new = translate(title) { button.setTitle(new, for: state) }
+            if title != normal, let new = translate(button, "title.\(state.rawValue)", title) { button.setTitle(new, for: state) }
         }
+        if let new = translate(button, "normal", normal) { button.setTitle(new, for: .normal) }
     }
 
     private static func hasUniformAttributes(_ attributed: NSAttributedString?) -> Bool {

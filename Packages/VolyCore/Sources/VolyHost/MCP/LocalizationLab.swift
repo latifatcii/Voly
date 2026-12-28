@@ -68,7 +68,8 @@ extension MCPToolbox {
             Check up to 24 combinations of language, appearance, text size, contrast and device. \
             Omitted dimensions keep the current value. Checks use the same config as audit_screen. \
             Device-wide changes require device controls and full write permission. Restores settings \
-            after the run. If an app overrides appearance, the requested checks are unverified and \
+            after the run. Check settingsRestored and uiRestorationVerified separately. Each row \
+            separates requested, simulator and observed traits. On a theme mismatch checks are unverified and \
             observedAudit describes the actual theme. A moving layout produces a partial row with \
             layoutSettled=false. Activity recreation can change the screen. Check partial rows.
             """, inputSchema: schema([
@@ -168,7 +169,8 @@ extension MCPToolbox {
                 throw ToolError("The app language changed before this run started. Run the matrix again.")
             }
         }
-        let baseline = try await describeScreen(.init(), in: app)
+        let baseline = try await describeScreen(.init(includeTraitSummary: true), in: app)
+        let transactionID = UUID()
         var display = plan.device.map(DisplayTransaction.init)
         try await display?.prepare(DisplaySetting.allCases.filter { plan.variants[0][$0] != nil })
         var languageChanged = false
@@ -196,8 +198,9 @@ extension MCPToolbox {
                     guard ContinuousClock.now < deadline else { throw ToolError("Test exceeded 115 seconds. Run a smaller batch.") }
                     var refresh: LocalizationRefreshResult?
                     if let initial = plan.initial {
-                        let set = LocalizationOverrideRequest(language: language ?? initial.activeOverride,
+                        var set = LocalizationOverrideRequest(language: language ?? initial.activeOverride,
                             layoutDirectionMode: plan.forceRTL ? .rightToLeft : .followLanguage, refreshUI: true)
+                        set.transactionID = transactionID
                         languageChanged = true
                         guard case .localization(let applied) = try await send(.setLocalizationOverride(set), to: app) else {
                             throw ToolError("No response for the language change.")
@@ -231,9 +234,36 @@ extension MCPToolbox {
                         invalid = true
                     }
                     let expectedRTL = plan.forceRTL ? true : plan.initial?.available.first { $0.code == language }?.isRightToLeft
-                    if let expectedRTL, state?.isLayoutRightToLeft != expectedRTL {
-                        notes.append("The app did not adopt the requested \(expectedRTL ? "RTL" : "LTR") layout.")
-                        invalid = true
+                    if let expectedRTL {
+                        let requested = expectedRTL ? "RTL" : "LTR"
+                        let observed = screen.traits?.rootDirection ?? state.map { $0.isLayoutRightToLeft ? "RTL" : "LTR" }
+                        if observed != requested || state?.isLayoutRightToLeft != expectedRTL {
+                            let forced = screen.traits.map {
+                                $0.windowForcesDirection || (expectedRTL ? $0.forcedLTR : $0.forcedRTL) > 0
+                                    || $0.windowDirectionOverride == (expectedRTL ? "LTR" : "RTL")
+                            } ?? false
+                            notes.append("The app did not adopt the requested \(requested) layout."
+                                + (forced ? " An explicit UIKit direction was observed." : " No specific cause was verified."))
+                            invalid = true
+                        }
+                        if let traits = screen.traits, traits.differentDirection > 0 {
+                            notes.append("\(traits.differentDirection) visible descendants differ from the root direction. Check semantic overrides.")
+                            invalid = true
+                        }
+                    }
+                    if let traits = screen.traits, expectedRTL != nil || variant[.appearance] != nil {
+                        if traits.truncated {
+                            notes.append("Only part of the view hierarchy could be checked for traits.")
+                            invalid = true
+                        }
+                        if traits.hasSwiftUIHost {
+                            notes.append("UIKit hosting traits were sampled. Local SwiftUI environment overrides cannot be verified.")
+                            if expectedRTL != nil { invalid = true }
+                        }
+                        if variant[.appearance] != nil, traits.differentAppearance > 0 {
+                            notes.append("\(traits.differentAppearance) visible descendants differ from the root appearance.")
+                            invalid = true
+                        }
                     }
                     if let refresh, refresh.unresolved + refresh.ambiguous > 0 {
                         notes.append("\(refresh.unresolved) unresolved and \(refresh.ambiguous) ambiguous strings. Rebuild the screen to verify.")
@@ -246,7 +276,9 @@ extension MCPToolbox {
                                 notes.append("Screen changed while verifying checks.")
                                 invalid = true
                             }
+                            let traits = screen.traits
                             screen = verified
+                            screen.traits = verified.traits ?? traits
                         } else {
                             unstable = report
                             notes += report.notes
@@ -255,11 +287,25 @@ extension MCPToolbox {
                     try await requireAccess()
                     let unstableRow = !sample.settled || unstable != nil
                     if exporting && unstableRow { notes.append("No issue report was captured for this unstable variant.") }
+                    var simulatorAppearance: String?
+                    if let requested = variant[.appearance], let device = plan.device {
+                        let native = try await device.read(.appearance)
+                        simulatorAppearance = device.android ? ["yes":"dark","no":"light"][native] : native
+                        if simulatorAppearance != requested {
+                            notes.append("The simulator theme changed while checking the app.")
+                            invalid = true
+                        }
+                    }
                     let mismatches = variant.filter { !$0.key.matches($0.value, screen: screen, platform: app.platform) }
                     let appearanceOnly = !invalid && unstable == nil && mismatches.count == 1 && mismatches[.appearance] != nil
                     for (setting, value) in mismatches {
                         if setting == .appearance {
-                            notes.append("Requested \(value), but the app displayed \(screen.appearance). Check the app’s theme settings or appearance override.")
+                            let traits = screen.traits
+                            let overrides = [traits?.controllerStyleOverride, traits?.windowStyleOverride, traits?.declaredStyle]
+                            let explanation = overrides.contains(screen.appearance)
+                                ? "The app has an explicit appearance override."
+                                : "Check the app’s theme settings. The cause was not verified."
+                            notes.append("Requested \(value), simulator \(simulatorAppearance ?? "unknown"), app \(screen.appearance). " + explanation)
                         } else {
                             notes.append("App did not adopt \(setting.rawValue) \(value).")
                         }
@@ -278,7 +324,8 @@ extension MCPToolbox {
                     }
                     try result.append(report, screen: screen, app: app, notes: notes, language: language,
                                       state: state, refresh: refresh, layoutSettled: sample.settled,
-                                      variant: variant, observedAudit: observedAudit)
+                                      variant: variant, observedAudit: observedAudit, simulatorAppearance: simulatorAppearance,
+                                      requestedDirection: expectedRTL.map { $0 ? "RTL" : "LTR" })
                     if exporting && !unstableRow {
                         guard !invalid, let row = result.rows.last, let findings = row["audit"], await inspector.allowsReports else {
                             throw ToolError("The requested condition was not verified. No report was captured.")
@@ -300,26 +347,75 @@ extension MCPToolbox {
         // A caller may cancel during a write. Always run cleanup, including
         // independent verification, in a fresh task and wait for it to finish.
         let transaction = display, changed = languageChanged
-        let errors = await Task.detached {
+        let cleanup = await Task.detached {
             var errors = await transaction?.restore() ?? []
+            var skipped = 0
             if changed, let initial = plan.initial {
-                let restore = LocalizationOverrideRequest(language: initial.activeOverride,
+                var restore = LocalizationOverrideRequest(language: initial.activeOverride,
                     layoutDirectionMode: initial.layoutDirectionMode, refreshUI: true)
+                restore.transactionID = transactionID
+                restore.restoring = true
                 do {
                     guard case .localization(let restored) = try await send(.setLocalizationOverride(restore), to: app),
                           restored.activeOverride == initial.activeOverride, restored.layoutDirectionMode == initial.layoutDirectionMode else {
                         throw ToolError("Original values could not be verified.")
                     }
+                    skipped = restored.lastRefresh?.skippedOnRestore ?? 0
                 } catch {
                     errors.append("Set the app back to \(initial.activeOverride ?? "system") / \(initial.layoutDirectionMode.rawValue).")
                 }
             }
             if changed || transaction != nil { await inspector.appDidChange(app.id) }
-            return errors
+            var matches = true
+            if changed || transaction != nil {
+                do {
+                    matches = try await verifyRestore(app: app, baseline: baseline, initial: plan.initial)
+                } catch {
+                    errors.append(Self.message(error))
+                }
+            }
+            return (errors, matches, skipped)
         }.value
+        let (errors, matches, skipped) = cleanup
         guard errors.isEmpty else { throw ToolError("Restore failed. " + errors.joined(separator: " ")) }
-        if let failure { throw failure }
+        result.recordRestore(app, initial: plan.initial, verified: matches, skipped: skipped)
+        if let failure {
+            guard matches && skipped == 0 else {
+                throw ToolError(Self.message(failure) + " Settings restored, but the visible UI could not be verified. Review the screen before continuing.")
+            }
+            throw failure
+        }
     }
+
+    /// Compare two consecutive post-cleanup reads, including app-rendered
+    /// strings. Never return baseline text to clients or write it back.
+    private func verifyRestore(app: MCPApp, baseline: ScreenDescription, initial: LocalizationState?) async throws -> Bool {
+        guard !baseline.isTruncated, !baseline.roots.isEmpty, baseline.traits?.truncated != true else { return false }
+        let before = VisibleContent(baseline)
+        var lastMatched = false
+        for _ in 0..<5 {
+            do {
+                try await Task.sleep(for: .milliseconds(app.platform == .android ? 250 : 120))
+                guard await inspector.access != .off else { return false }
+                let screen = try await describeScreen(.init(checkLayout: false, includeTraitSummary: true), in: app)
+                var matched = !screen.isTruncated && !screen.roots.isEmpty && VisibleContent(screen) == before
+                if let initial {
+                    guard case .localization(let actual) = try await send(.localizationState, to: app) else { return false }
+                    guard actual.activeOverride == initial.activeOverride, actual.layoutDirectionMode == initial.layoutDirectionMode else {
+                        throw RestoreConflict()
+                    }
+                    matched = matched && actual.isLayoutRightToLeft == initial.isLayoutRightToLeft
+                }
+                if matched && lastMatched { return true }
+                lastMatched = matched
+            } catch is RestoreConflict {
+                throw ToolError("The language or direction setting changed after cleanup. No further edit was attempted.")
+            } catch { return false }
+        }
+        return false
+    }
+
+    private struct RestoreConflict: Error {}
 
     private func sampleLayout(_ app: MCPApp, expected: [DisplaySetting: String], requireAccess: () async throws -> Void) async throws
         -> (screen: ScreenDescription, settled: Bool) {
@@ -327,7 +423,7 @@ extension MCPToolbox {
         var prior: ScreenDescription?
         for attempt in 0..<10 {
             try await requireAccess()
-            let current = try await describeScreen(.init(), in: app)
+            let current = try await describeScreen(.init(includeTraitSummary: true), in: app)
             try Task.checkCancellation()
             if !current.roots.isEmpty, let prior, current.topViewController == prior.topViewController,
                current.labViews.map(\.frame) == prior.labViews.map(\.frame),
@@ -346,6 +442,31 @@ extension MCPToolbox {
     }
 }
 
+/// No object IDs or frames. Recreating a screen is fine if its visible text
+/// and observed traits really did return. A data change makes this uncertain.
+private struct VisibleContent: Equatable {
+    let bundle: String?
+    let controller: String?
+    let style: String
+    let size: String
+    let traits: ScreenTraitSummary?
+    let text: [[String?]]
+
+    init(_ screen: ScreenDescription) {
+        bundle = screen.bundleIdentifier
+        controller = screen.topViewController
+        style = screen.appearance
+        size = screen.contentSizeCategory
+        traits = screen.traits
+        text = screen.labViews.compactMap { view in
+            guard !view.isHidden, view.alpha > 0.01, !view.state.contains("secure"),
+                  !view.flags.contains(.offscreen),
+                  view.text != nil || view.placeholder != nil || view.accessibilityLabel != nil else { return nil }
+            return [view.className, view.accessibilityIdentifier, view.text, view.placeholder, view.accessibilityLabel]
+        }
+    }
+}
+
 private struct MatrixSummary {
     var html: JSONValue?
     var rows: [JSONValue] = []
@@ -353,12 +474,40 @@ private struct MatrixSummary {
     var images: [MCPToolResult.Content] = []
     var violations = 0
     var partial = false
+    var uiVerified = true
+    var completeRestore = true
+    var restorations: [JSONValue] = []
+
+    mutating func recordRestore(_ app: MCPApp, initial: LocalizationState?, verified: Bool, skipped: Int) {
+        let complete = verified && skipped == 0
+        uiVerified = uiVerified && verified
+        completeRestore = completeRestore && complete
+        partial = partial || !complete
+        var info: [String:JSONValue] = ["app":.string(app.id), "settingsRestored":true,
+            "uiRestorationVerified":.bool(verified), "skippedControls":.int(Int64(skipped)), "restored":.bool(complete)]
+        if let initial {
+            info["systemLanguage"] = initial.preferredLanguage.map(JSONValue.string) ?? .null
+            info["bundleLanguage"] = initial.systemLanguage.map(JSONValue.string) ?? .null
+            info["initialOverride"] = initial.activeOverride.map(JSONValue.string) ?? .null
+            info["initialDirection"] = initial.isLayoutRightToLeft ? "RTL" : "LTR"
+            info["initialDirectionMode"] = .string(initial.layoutDirectionMode.rawValue)
+        }
+        if let source = rows.first(where: { $0["app"] == .string(app.id) })?["localization"]?["sourceLanguage"] {
+            info["inferredSourceLanguage"] = source
+        }
+        if !complete {
+            let note = "Settings restored. Some controls or visible text could not be verified. App updates were preserved. Review the screen and reopen it if needed."
+            lines.append(note)
+            info["note"] = .string(note)
+        }
+        restorations.append(.object(info))
+    }
 
     mutating func append(_ report: AuditReport, screen: ScreenDescription, app: MCPApp, notes: [String],
                          language: String?, state: LocalizationState?, refresh: LocalizationRefreshResult?,
                          layoutSettled: Bool, variant: [DisplaySetting: String],
-                         observedAudit: AuditReport?) throws {
-        let direction = state.map { $0.isLayoutRightToLeft ? "RTL" : "LTR" } ?? "current"
+                         observedAudit: AuditReport?, simulatorAppearance: String?, requestedDirection: String?) throws {
+        let direction = screen.traits?.rootDirection ?? state.map { $0.isLayoutRightToLeft ? "RTL" : "LTR" } ?? "current"
         let language = language ?? state?.activeOverride ?? state?.systemLanguage ?? "current"
         let device = app.simulatorName ?? app.simulatorUDID ?? app.name
         let unit = app.platform == .android ? "dp" : "pt"
@@ -383,6 +532,11 @@ private struct MatrixSummary {
                      "notes": .array(notes.map(JSONValue.string)), "partial": .bool(incomplete),
                      "layoutSettled": .bool(layoutSettled),
                      "audit": try .parse(JSONEncoder().encode(report))]
+        row["observedAppearance"] = .string(screen.appearance)
+        row["simulatorAppearance"] = simulatorAppearance.map(JSONValue.string) ?? .null
+        row["observedDirection"] = .string(screen.traits?.rootDirection ?? direction)
+        if let requestedDirection { row["requestedDirection"] = .string(requestedDirection) }
+        if let traits = screen.traits { row["traits"] = try .parse(JSONEncoder().encode(traits)) }
         if let observedAudit {
             row["observedAudit"] = try .parse(JSONEncoder().encode(observedAudit))
             lines.append("Observed \(screen.appearance) · \(observedAudit.summary)")
@@ -404,7 +558,10 @@ private struct MatrixSummary {
     var report: MCPToolResult {
         let summary = "\(rows.count) variants · \(violations) failed checks" + (partial ? " · partial" : "") + " · settings restored"
         var result = MCPToolResult.report(([summary] + lines).joined(separator: "\n"), data: [
-            "results": .array(rows), "restored": true, "violations": .int(Int64(violations)), "partial": .bool(partial)])
+            "results": .array(rows), "restored": .bool(completeRestore), "settingsRestored": true,
+            "uiRestorationVerified": .bool(uiVerified), "partialRestoration": .bool(!completeRestore),
+            "relaunchRequired": completeRestore ? false : .null,
+            "restoration": .array(restorations), "violations": .int(Int64(violations)), "partial": .bool(partial)])
         if let html, var fields = result.structuredContent?.objectValue {
             fields["html"] = html
             result.structuredContent = .object(fields)

@@ -25,7 +25,7 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
 
 1. Download `Voly-<version>.dmg` from [Releases](https://github.com/latifatcii/Voly/releases).
 2. Open it and drag **Voly** into **Applications**.
-3. Open Voly. The 2.2.0 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
+3. Open Voly. The 2.3.0 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
 
 Requirements: macOS 14 or later, and Xcode with at least one iOS Simulator runtime. Runtime integration is verified on Xcode 26.2 with the iOS 18.3 and 26.2 simulator runtimes and on Xcode 27.2 with the iOS 27.2 runtime; on a runtime it can't work with, Voly says so instead of guessing. Simulators are shown by Simulator.app through Xcode 26 and by Device Hub from Xcode 27; Voly works next to either.
 
@@ -45,7 +45,7 @@ For Android: `adb` (the Android SDK's platform-tools, as installed by Android St
 
 1. Launch Voly. It lives in the menu bar. Each booted simulator gets runtime integration within a few seconds.
 2. Run your app as usual — Xcode ⌘R, the home screen, or `simctl launch`. It comes up inspectable, with the debugger still attached.
-3. Press **⌘E** while the Simulator or Device Hub is frontmost (or **⌃⌥⌘V** from anywhere) to show Voly. It docks next to the simulator window you last focused and opens in pick mode: click a view in any simulator to select it. Press Esc to hand taps back to the app.
+3. Press **⌘E** while the Simulator or Device Hub is frontmost (or **⌃⌥⌘V** from anywhere) to show Voly. It docks next to the simulator window you last focused and opens in pick mode. Click a view on that device to select it. Press Esc to hand taps back to the app. Hiding Voly with ⌘E or the close button clears picking, highlights and measurement guides across all connected apps.
 
 Apps that were already running before Voly started are listed as not instrumented; they become inspectable the next time they launch. Voly never restarts an app by itself — the **Relaunch…** button next to such an app does it after asking.
 
@@ -57,7 +57,7 @@ Apps that were already running before Voly started are listed as not instrumente
 | ⌃⌥⌘J | Jump to Source for the selected view |
 | Esc | Leave pick mode |
 
-Voly asks for Accessibility permission only for live hover measurement while picking. Everything else, including docking and selecting by click, works without it.
+With multiple iPhones open, bring a Simulator or Device Hub window to the front to switch devices. A manual choice in **Simulators** stays selected until the focused device changes. Voly uses the front window’s title or existing Accessibility access to identify it. If the title is unavailable or ambiguous, choose the app in **Simulators**. Click selection still works without Accessibility. Live hover measurement needs Accessibility and a matching window.
 
 ### Choosing simulators and apps
 
@@ -96,7 +96,7 @@ Open the flask tab to take a baseline and compare it after an edit, relaunch or 
 
 Open **Network** or use **⌘K** to find a panel. For launch traffic, select the running debug app and choose **Capture launch**. This restarts the app. Voly loads its own agent on the simulator or emulator without adding dependencies to the target project. On Android, ordinary late attachment can only show calls made after attachment. On iOS, the network observer starts before the UIKit inspector.
 
-Select **Capture… → Request & response**, confirm the exact host and repeat the interaction. Inspect query parameters, headers and supported bodies, compare exchanges or open an editable draft. **Repeat…** asks for local confirmation before sending a real request from the Mac. The **…** menu beside the filter offers search, bookmarks, a waterfall and HAR import and export. **Simulate** supports up to 20 rules per process, including query, header and GraphQL conditions.
+Select **Capture… → Request & response**, choose an explicit allowlist and repeat the interaction. Enhanced iOS capture supports up to eight hosts, 200 exchanges and 5 MiB per body with an adjustable memory budget. Pin an exchange while inspecting it, edit a captured JSON response in **Mock…** and disable or remove the rule to return to real traffic. Inspect query parameters, headers and supported bodies, compare exchanges or open an editable draft. **Repeat…** asks for local confirmation before sending a real request from the Mac. The **…** menu beside the filter offers search, bookmarks, a waterfall and HAR import and export. **Simulate** supports up to 20 rules per process, including query, header and GraphQL conditions.
 
 **Find the right call.** Press **⌘F** for a route filter, or combine method, status, content type and conditions in **Advanced filters**. Save a named filter with the bookmark button and pin it to reuse it across launches. **⇧⌘F** searches across requests and responses. Click a highlighted snippet to open the field, then press **⌘G** or **⇧⌘G** to move between matches. Use the filter icon in Find to keep matching requests and save the search criteria.
 
@@ -195,7 +195,7 @@ UINavigationTransitionView #9 › UIViewControllerWrapperView #10 › UIView #11
 | `capture_launch`, `trace_read`, `wait_for_request`, `trace_pause`, `trace_clear` | Inspect app HTTP activity and control capture |
 | `curl_capture`, `export_curl` | [Copy a request as cURL](DIAGNOSTICS.md#copy-a-request-as-curl) with short-lived, host-specific capture |
 | `network_filters`, `network_save_filter` | List and use saved filters, create, update, pin, rename or delete with a separate permission |
-| `network_capture`, `network_details`, `network_search` | Inspect filtered headers, query items and bodies, project JSON values or search the active host capture |
+| `network_capture`, `network_pin`, `network_details`, `network_search` | Inspect filtered headers, query items and bodies, project JSON values or search the active host capture |
 | `network_compare`, `trace_mark`, `trace_export` | Compare two exchanges, bookmark a request, export filtered HAR 1.2 |
 | `compose_curl`, `network_repeat` | Edit a same-origin request, copy it or send it from the Mac with explicit approval |
 | `mock_set`, `mock_clear`, `throttle`, `run_scenario` | Simulate a response, latency or offline behavior and verify the UI |
@@ -203,7 +203,7 @@ UINavigationTransitionView #9 › UIViewControllerWrapperView #10 › UIView #11
 | `design_diff`, `create_issue_report` | Compare reference pixels and generate masked HTML |
 | `saved_links`, `save_link` | Manage session favorites for the selected app |
 
-All 63 tools are listed through MCP. Reports retain readable text and expose structured results in `structuredContent`. For ambiguous app names, bundle IDs and process IDs, pass the exact `handle` from `list_apps` as `app`. Use `set_user_default` with an explicit `null` to delete a key. Omitting the value is an error.
+All 64 tools are listed through MCP. Reports retain readable text and expose structured results in `structuredContent`. For ambiguous app names, bundle IDs and process IDs, pass the exact `handle` from `list_apps` as `app`. Use `set_user_default` with an explicit `null` to delete a key. Omitting the value is an error.
 
 
 - **Local only.** The agent starts `Voly --mcp`, which talks to the running Voly over a socket in `~/Library/Developer/Voly/` that only your user can open. Nothing listens on the network.
@@ -358,7 +358,7 @@ scripts/package-release.sh
 
 # Distribution build using a local Developer ID Application identity
 # Optionally export VOLY_NOTARY_PROFILE with a stored notarytool profile
-VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.2.0
+VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.3.0
 ```
 
 ```

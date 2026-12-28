@@ -41,7 +41,8 @@ public final class VolyAgentRuntime: PreviewHostProvider {
     /// Injected agents require this token in the handshake; nil (SDK mode,
     /// discovered over Bonjour) keeps the open LAN behaviour.
     private var authToken: String?
-    /// The one connection that has presented `authToken`.
+    /// Owns the on-screen UI. An injected agent requires a valid handshake,
+    /// while a tokenless SDK agent accepts the current connection directly.
     private var authenticatedConnectionID: UInt64?
 
     public func bootstrap(mode: Mode = .sdk) {
@@ -139,7 +140,20 @@ public final class VolyAgentRuntime: PreviewHostProvider {
     }
 
     private func pumpIncoming(server: WebSocketServer) async {
-        for await message in server.incoming {
+        for await event in server.events {
+            let message: WebSocketServer.Incoming
+            switch event {
+            case .disconnected(let id):
+                guard id == authenticatedConnectionID else { continue }
+                authenticatedConnectionID = nil
+                pick.exit()
+                continue
+            case .message(let incoming):
+                // An earlier request (e.g. a screenshot) may have suspended
+                // long enough for the inspector to disconnect or be replaced.
+                guard await server.isConnected(incoming.connectionID) else { continue }
+                message = incoming
+            }
             var rejectedHandshake = false
             let response = await dispatcher.handle(envelope: message.envelope) { command in
                 do {
@@ -160,7 +174,10 @@ public final class VolyAgentRuntime: PreviewHostProvider {
     /// With a token configured, a connection must open with a handshake that
     /// carries it; until then every command is refused.
     private func authorize(_ command: Command, connectionID: UInt64) throws {
-        guard let authToken else { return }
+        guard let authToken else {
+            authenticatedConnectionID = connectionID
+            return
+        }
         if case .handshake(let request) = command {
             guard let presented = request.authToken, Self.constantTimeEquals(presented, authToken) else {
                 throw InspectorError.unauthorized
@@ -196,8 +213,10 @@ public final class VolyAgentRuntime: PreviewHostProvider {
         ) { [weak self] note in
             // We put the ObjectID in note.object as NSNumber to avoid userInfo bridging bugs.
             let id = (note.object as? NSNumber)?.uint64Value
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+            MainActor.assumeIsolated {
+                guard let self, let server = self.server,
+                      let connection = self.authenticatedConnectionID,
+                      let session = self.pick.activeSession else { return }
                 guard let id, id != 0 else {
                     log.error("pick notification with no id — ignoring")
                     return
@@ -207,17 +226,14 @@ public final class VolyAgentRuntime: PreviewHostProvider {
                 // sends Command.exitPickMode when the user explicitly toggles off.
                 log.notice("pick id=\(id) — highlight + send event (pick stays active)")
                 self.overlay.highlight(viewID: id)
-                if let server = self.server {
-                    let event = Event.selectionChanged(id)
-                    if let envelope = try? Framing.encodeEvent(event, id: 0) {
-                        do {
-                            // Events only go to a client that has authenticated.
-                            if self.authToken != nil, self.authenticatedConnectionID == nil { return }
-                            try await server.send(envelope, to: self.authenticatedConnectionID)
-                            log.notice("selectionChanged(\(id)) event sent")
-                        } catch {
-                            log.error("failed to send selectionChanged event: \(String(describing: error), privacy: .public)")
-                        }
+                Task { @MainActor [weak self] in
+                    guard let self, self.pick.activeSession == session,
+                          self.authenticatedConnectionID == connection else { return }
+                    do {
+                        let envelope = try Framing.encodeEvent(.selectionChanged(id), id: 0)
+                        try await server.send(envelope, to: connection)
+                    } catch {
+                        log.error("failed to send selectionChanged event: \(String(describing: error), privacy: .public)")
                     }
                 }
             }

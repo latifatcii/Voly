@@ -28,6 +28,8 @@ final class SimulatorHoverMonitor {
     private var pendingLocation: NSPoint?
     private var cachedRegion: Region?
     private var regionRefreshTask: Task<Void, Never>?
+    /// The agent may already have drawn guides before it replies.
+    private var hoverAnchor: ObjectID?
     /// Reset on every Voly launch. We prompt at most once per session — if the
     /// user dismisses the dialog we don't re-spam them when they toggle Pick
     /// again, but we still guide them the first time hover is needed after a
@@ -65,7 +67,7 @@ final class SimulatorHoverMonitor {
                 }
             }
         }
-        guard eventMonitor == nil else { return trusted }
+        guard regionRefreshTask == nil else { return trusted }
         refreshRegion()
         startRegionRefreshLoop()
         installMonitor()
@@ -76,45 +78,54 @@ final class SimulatorHoverMonitor {
     func stop() {
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
         eventMonitor = nil
-        throttleTask?.cancel()
-        throttleTask = nil
         regionRefreshTask?.cancel()
         regionRefreshTask = nil
-        pendingLocation = nil
-        cachedRegion = nil
+        invalidateRegion()
         session?.measurement.hoverID = nil
         log.notice("stop: monitor removed")
     }
 
+    /// Object IDs and display geometry belong to one connection. The
+    /// session clears that agent's overlays separately when switching.
+    func invalidateRegion() {
+        cachedRegion = nil
+        cancelHover()
+    }
+
+    private func cancelHover() {
+        throttleTask?.cancel()
+        throttleTask = nil
+        pendingLocation = nil
+        hoverAnchor = nil
+    }
+
+    private func leaveDisplay() {
+        guard hoverAnchor != nil || throttleTask != nil else { return }
+        let needsClear = hoverAnchor != nil
+        cancelHover()
+        if needsClear { session?.clearHoverMeasurement() }
+    }
+
     // MARK: - Region
 
-    private struct Region {
+    private struct Region: Equatable {
         let screenFrame: CGRect   // Cocoa bottom-left, where iOS is rendered on screen
         let iosPointSize: CGSize  // e.g. 393 × 852
         let sceneID: ObjectID
     }
 
     private func refreshRegion() {
-        guard let state = session?.state else {
-            if cachedRegion != nil { log.info("refreshRegion: no session") }
-            cachedRegion = nil
-            return
-        }
-        guard let snapshot = state.hierarchy else {
-            if cachedRegion != nil { log.info("refreshRegion: no snapshot (not connected?)") }
-            cachedRegion = nil
-            return
-        }
-        guard let firstScene = snapshot.scenes.first,
+        guard let session, session.canMeasureHover,
+              let firstScene = session.state.hierarchy?.scenes.first,
               let firstWindow = firstScene.windowsInline.first
         else {
-            if cachedRegion != nil { log.info("refreshRegion: snapshot has no scene/window") }
+            leaveDisplay()
             cachedRegion = nil
             return
         }
         let pointSize = (firstWindow.windowFrame ?? firstWindow.frame).cg.size
         let screenFrame: CGRect?
-        if session?.isActiveAgentAndroid == true {
+        if session.isActiveAgentAndroid {
             // The app's window is the whole display, in dp; the emulator
             // shows the display under its title bar.
             screenFrame = emulators.androidDisplayFrame(displaySize: pointSize, cursor: currentLocation())
@@ -123,8 +134,9 @@ final class SimulatorHoverMonitor {
         } else {
             screenFrame = nil
         }
-        guard let screenFrame else {
+        guard let screenFrame, !screenFrame.isEmpty else {
             if cachedRegion != nil { log.info("refreshRegion: the device's screen was not found on this Mac's screen") }
+            leaveDisplay()
             cachedRegion = nil
             return
         }
@@ -133,12 +145,16 @@ final class SimulatorHoverMonitor {
             iosPointSize: pointSize,
             sceneID: firstScene.id
         )
-        let changed = cachedRegion?.screenFrame != newRegion.screenFrame
-            || cachedRegion?.iosPointSize != newRegion.iosPointSize
-            || cachedRegion?.sceneID != newRegion.sceneID
-        cachedRegion = newRegion
-        if changed {
+        if cachedRegion != newRegion {
+            leaveDisplay()
+            cachedRegion = newRegion
             log.notice("refreshRegion: screen=\(String(describing: newRegion.screenFrame), privacy: .public) pt=\(String(describing: newRegion.iosPointSize), privacy: .public) scene=\(newRegion.sceneID)")
+            // A move during a focus switch may have preceded this region.
+            if session.state.selectedViewID != nil { pointerMoved() }
+        } else if let hoverAnchor,
+                  hoverAnchor != session.state.selectedViewID || !screenFrame.contains(currentLocation()) {
+            // The global monitor doesn't receive moves over Voly's own window.
+            leaveDisplay()
         }
     }
 
@@ -151,8 +167,7 @@ final class SimulatorHoverMonitor {
                 #if DEBUG
                 // A scripted run has no hand on the mouse.
                 if let self, ScriptedRun.hoverLocation != nil {
-                    self.pendingLocation = self.currentLocation()
-                    self.kickThrottle()
+                    self.pointerMoved()
                 }
                 #endif
             }
@@ -172,9 +187,7 @@ final class SimulatorHoverMonitor {
     private func installMonitor() {
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                self.pendingLocation = self.currentLocation()
-                self.kickThrottle()
+                self?.pointerMoved()
             }
         }
         if eventMonitor == nil {
@@ -184,35 +197,45 @@ final class SimulatorHoverMonitor {
         }
     }
 
-    private func kickThrottle() {
-        if throttleTask != nil { return }
+    private func pointerMoved() {
+        guard regionRefreshTask != nil, session?.canMeasureHover == true else { return }
+        let location = currentLocation()
+        guard cachedRegion?.screenFrame.contains(location) == true else {
+            leaveDisplay()
+            return
+        }
+        pendingLocation = location
+        guard throttleTask == nil else { return }
+        // Coalesce while the response is outstanding too. A slow agent
+        // must never build up a queue of obsolete hit tests.
         throttleTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 33_000_000)
-            guard let self else { return }
-            self.throttleTask = nil
-            await self.emitHover()
+            while let self {
+                do { try await Task.sleep(for: .milliseconds(33)) } catch { return }
+                guard !Task.isCancelled else { return }
+                await self.emitHover()
+                // stop(), leaveDisplay() or a switch may already have
+                // installed another task. Don't clear its handle.
+                guard !Task.isCancelled else { return }
+                if self.pendingLocation == nil {
+                    self.throttleTask = nil
+                    return
+                }
+            }
         }
     }
 
     private var emitCount: Int = 0
-    private var lastLoggedOutOfRegion: Bool = false
 
     private func emitHover() async {
         guard let loc = pendingLocation else { return }
-        guard let region = cachedRegion else {
-            log.info("emitHover: no cached region (refreshRegion failed)")
-            session?.measurement.hoverID = nil
+        pendingLocation = nil
+        guard let session, session.canMeasureHover,
+              let anchor = session.state.selectedViewID,
+              let region = cachedRegion, region.screenFrame.contains(loc)
+        else {
+            leaveDisplay()
             return
         }
-        guard region.screenFrame.contains(loc) else {
-            if !lastLoggedOutOfRegion {
-                log.info("emitHover: cursor \(String(describing: loc), privacy: .public) outside region \(String(describing: region.screenFrame), privacy: .public)")
-                lastLoggedOutOfRegion = true
-            }
-            session?.measurement.hoverID = nil
-            return
-        }
-        lastLoggedOutOfRegion = false
         let relX = loc.x - region.screenFrame.minX
         let relY = region.screenFrame.maxY - loc.y
         let scaleX = region.iosPointSize.width  / region.screenFrame.width
@@ -222,18 +245,18 @@ final class SimulatorHoverMonitor {
         // Live end-to-end measurement on the agent. Bypasses client-side
         // FrameMeasurement + snapshot frames (stale / wrong for views in
         // reused collection cells, orthogonal scroll sections, etc.).
-        guard let session = self.session,
-              let anchor = session.state.selectedViewID
-        else {
-            session?.measurement.hoverID = nil
-            return
-        }
+        hoverAnchor = anchor
         let result = await session.liveMeasureHover(
             anchor: anchor,
             x: iosPoint.x,
             y: iosPoint.y,
             sceneID: region.sceneID
         )
+        guard !Task.isCancelled, session.canMeasureHover else { return }
+        guard anchor == session.state.selectedViewID, region.screenFrame.contains(currentLocation()) else {
+            leaveDisplay()
+            return
+        }
         emitCount += 1
         if emitCount == 1 || emitCount % 20 == 0 {
             log.notice("emitHover #\(self.emitCount): loc=\(String(describing: loc), privacy: .public) → iosPt=\(String(describing: iosPoint), privacy: .public) → other=\(result.otherID.map(String.init) ?? "nil", privacy: .public) kind=\(result.summary.map { String(describing: $0.kind) } ?? "nil", privacy: .public)")
@@ -241,6 +264,4 @@ final class SimulatorHoverMonitor {
         session.measurement.hoverID = result.otherID
         session.lastMeasurementSummary = result.summary
     }
-
-    private var lastLoggedHitID: ObjectID?
 }

@@ -36,7 +36,13 @@ final class MCPService {
     }
 
     func setMode(_ mode: MCPPermissionMode, for permission: MCPPermission) {
+        let granted = permissions.allows(permission)
         permissions.setMode(mode, for: permission)
+        // Revoke the underlying in-process capture, including requests still
+        // in flight. Erasing never requires the grant that was just withdrawn.
+        if granted && mode == .never && [.inspect, .network, .details, .curl].contains(permission) {
+            eraseCaptures()
+        }
     }
 
     private(set) var recentCalls: [ToolCall] = []
@@ -87,7 +93,17 @@ final class MCPService {
         }
     }
 
+    private func eraseCaptures() {
+        guard let session else { return }
+        let action = DebugAction(name:"curl_capture",payload:#"{"enabled":false}"#)
+        for peer in session.connections.peers {
+            let id = peer.id
+            Task { _ = try? await session.send(.debugAction(action),toPeer:id) }
+        }
+    }
+
     func stop() {
+        if listener != nil { eraseCaptures() }
         listener?.stop()
         listener = nil
     }

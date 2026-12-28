@@ -208,8 +208,8 @@ final class RequestExportTests: XCTestCase {
         _ = try call("curl_capture", details)
         finish(pending)
         XCTAssertEqual(try call("trace_read")["details_ids"] as? [Int], [])
-        for _ in 0..<21 { finish(try XCTUnwrap(inspector.begin(post()))) }
-        XCTAssertEqual(try call("trace_read")["details_ids"] as? [Int], Array(3...22))
+        for _ in 0..<65 { finish(try XCTUnwrap(inspector.begin(post()))) }
+        XCTAssertEqual(try call("trace_read")["details_ids"] as? [Int], Array(3...66))
         XCTAssertNotNil(try call("network_details", #"{"id":2}"#)["error"])
         for (name, args) in [("curl_capture", #"{"enabled":false}"#), ("trace_clear", "{}"), ("trace_pause", #"{"paused":true}"#)] {
             _ = try call("curl_capture", details)
@@ -232,7 +232,7 @@ final class RequestExportTests: XCTestCase {
             let ticket = try XCTUnwrap(start.ticket)
             inspector.receive(Data(#"{"token":"HID"#.utf8) as NSData, response: id == 2 ? other : http, ticket: ticket)
             XCTAssertNotNil(try call("network_details", #"{"id":\#(id)}"#)["error"])
-            if id == 3 { inspector.receive(Data(repeating: 32, count: 256 * 1024) as NSData, response: http, ticket: ticket) }
+            if id == 3 { inspector.receive(Data(repeating: 32, count: 1024 * 1024) as NSData, response: http, ticket: ticket) }
             if id == 5 {
                 _ = try call("curl_capture", details)
                 XCTAssertFalse(inspector.acceptsDelegateData(ticket))

@@ -92,7 +92,7 @@ public enum NetworkAnalysis {
         (event["method"]?.stringValue ?? "") + " " + (event["host"]?.stringValue ?? "") + (event["path"]?.stringValue ?? "")
     }
 
-    static func annotate(_ event: JSONValue, marks: [String: JSONValue]) -> JSONValue {
+    public static func annotate(_ event: JSONValue, marks: [String: JSONValue]) -> JSONValue {
         guard let id = event["id"]?.intValue, var row = event.objectValue else { return event }
         let note = marks[String(id)]
         guard note != nil || row["marked"] != nil else { return event }

@@ -1,5 +1,8 @@
 #if targetEnvironment(simulator) || os(macOS)
 import Foundation
+#if !VOLY_UNIFIED_BUILD
+import VolyProtocol
+#endif
 
 /// Process-local diagnostics. The linked SDK and physical devices cannot enable these.
 /// No transport object, URL, cookie, header, or request/response data goes into the log.
@@ -14,7 +17,17 @@ final class NetworkInspector: @unchecked Sendable {
     private var paused = false
     private var inspectJSON = false
     private var schemaGeneration = 0
-    private var export: RequestExport?
+    private var export: RequestExport? {
+        didSet {
+            if let source = upload?.source, export?.details(source) == nil { upload = nil }
+        }
+    }
+    private var expired: [Int] = []
+    private var redacting = false
+    // A partial upload is never a live rule. Only one transaction can be
+    // assembled at a time, with an absolute deadline and ordered offsets.
+    private var upload: (id: String, source: Int?, bytes: Data, deadline: ContinuousClock.Instant)?
+    private static let mockBudget = 16 << 20
     private var mocks: [Rule] = []
     private var throttle: Throttle?
     private let capacity: Int
@@ -41,11 +54,12 @@ final class NetworkInspector: @unchecked Sendable {
         let expires: ContinuousClock.Instant
         var hits = 0
         var claimed = false
-        var active: Bool { !once || !claimed }
+        var enabled = true
+        var active: Bool { enabled && (!once || !claimed) }
 
         var summary: [String: Any] {
             ["method": method, "host": host, "path": NetworkInspector.route(path), "hits": hits,
-             "rule_id": stub.id ?? "", "active": active, "status": stub.status,
+             "rule_id": stub.id ?? "", "active": active, "enabled": enabled, "status": stub.status,
              "query_count": query.count, "header_count": stub.headers.count, "once": once,
              "request_header_count": requestHeaders.count, "has_operation": operation != nil,
              "timeout": stub.failure == .timedOut, "delay_ms": stub.delay]
@@ -58,6 +72,12 @@ final class NetworkInspector: @unchecked Sendable {
         let expires: ContinuousClock.Instant
     }
 
+    /// Wall time only anchors the waterfall. Durations use a monotonic clock.
+    struct Origin: Sendable {
+        let time = ContinuousClock.now
+        let wall = Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
     struct Start: Sendable {
         let method, scheme, host, path: String
         let port: Int?
@@ -67,8 +87,7 @@ final class NetworkInspector: @unchecked Sendable {
         let epoch: Int?
         let schemaEpoch: Int?
         let ticket: UUID?
-        let time = ContinuousClock.now
-        let wall = Int64(Date().timeIntervalSince1970 * 1000)
+        let origin: Origin
     }
 
     private static let methods = Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"])
@@ -175,28 +194,58 @@ final class NetworkInspector: @unchecked Sendable {
         return 0
     }
 
-    func begin(_ request: URLRequest, upload: Bool = false) -> Start? {
+    func begin(_ request: URLRequest, upload: Bool = false, origin: Origin = Origin(),
+               deferLargeBody: Bool = false) -> Start? {
         guard let url = request.url, let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host?.lowercased() else { return nil }
         let method = request.httpMethod?.uppercased() ?? "GET"
         let path = url.path(percentEncoded: true)
         let raw = path.isEmpty ? "/" : path
-        let (enabled, delay, epoch, schemaEpoch, ticket, includeResponse) = lock.withLock {
+        let (enabled, delay, epoch, schemaEpoch, ticket, includeResponse, bodyLimit) = lock.withLock {
             prune()
             return (!paused || mocks.contains(where: \.active) || throttle != nil, throttle?.delay ?? 0,
                     paused ? nil : generation, inspectJSON && !paused ? schemaGeneration : nil,
-                    paused ? nil : export?.reserve(for: host), export?.includeResponse == true)
+                    paused ? nil : export?.reserve(for: host), export?.includeResponse == true, export?.bodyLimit ?? 16384)
         }
         guard enabled else { return nil }
         if let ticket {
-            let details = RequestExport.sanitized(request, upload: upload, includeResponse: includeResponse)
-            lock.withLock { export?.stage(ticket, details) }
+            let details = HTTPRedaction.sanitized(request, upload: upload, includeResponse: includeResponse,
+                                                 bodyLimit: bodyLimit, headerLimit: includeResponse ? HTTPRedaction.detailHeaders : 16384,
+                                                 deferLargeBody: deferLargeBody)
+            let pending = details["pending_redaction"] as? Bool == true ? request.httpBody : nil
+            lock.withLock {
+                export?.stage(ticket, details, source: pending)
+                if pending != nil { scheduleRedaction() }
+            }
         }
         return Start(method: Self.methods.contains(method) ? method : "OTHER", scheme: scheme,
                      host: String(host.prefix(253)), path: Self.route(raw), port: url.port,
                      requestBytes: epoch == nil ? nil : Self.requestSize(request, upload: upload),
                      requestKind: epoch == nil ? nil : Self.contentKind(request.value(forHTTPHeaderField: "Content-Type")),
-                     delay: delay, epoch: epoch, schemaEpoch: schemaEpoch, ticket: ticket)
+                     delay: delay, epoch: epoch, schemaEpoch: schemaEpoch, ticket: ticket, origin: origin)
+    }
+
+    // Called under lock. There is at most one scheduled consumer, with no
+    // request, response or raw body captured by a dispatch closure. Stop,
+    // expiry or eviction discards queued work with the underlying tickets.
+    private func scheduleRedaction() {
+        guard !redacting else { return }
+        redacting = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            while let job = self.lock.withLock({ () -> RequestExport.Redaction? in
+                guard let next = self.export?.nextRedaction() else {
+                    self.redacting = false
+                    return nil
+                }
+                return next
+            }) {
+                autoreleasepool {
+                    let fields = HTTPRedaction.redactedBody(job.data, mime: job.mime, limit: job.limit)
+                    self.lock.withLock { self.export?.commit(job, fields: fields) }
+                }
+            }
+        }
     }
 
     func discard(_ start: Start) {
@@ -236,7 +285,8 @@ final class NetworkInspector: @unchecked Sendable {
             .split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
         guard mime.isEmpty || mime == "application/json" || mime.hasSuffix("+json"),
               let data = request.httpBody ?? (sameRequest ? original?.httpBody : nil),
-              data.count <= 16 * 1024, String(data: data, encoding: .utf8) != nil,
+              data.count <= HTTPRedaction.maxBody, HTTPRedaction.withinJSONBudget(data),
+              String(data: data, encoding: .utf8) != nil,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return object["operationName"] as? String
     }
@@ -246,14 +296,18 @@ final class NetworkInspector: @unchecked Sendable {
     func claimStub(_ request: URLRequest, original: URLRequest? = nil) -> Stub? {
         guard let url = request.url, let host = url.host?.lowercased(),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        let method = request.httpMethod?.uppercased() ?? "GET"
+        let raw = url.path(percentEncoded: true)
+        let path = raw.isEmpty ? "/" : raw
+        // Only parse GraphQL JSON for matching routes, outside the trace lock.
+        let needsName = method != "GET" && lock.withLock {
+            mocks.contains { $0.active && $0.method == method && $0.host == host && $0.path == path && $0.operation != nil }
+        }
+        let operation = needsName ? Self.operation(request,original:original) : nil
         return lock.withLock {
             prune()
             if !mocks.isEmpty {
-                let method = request.httpMethod?.uppercased() ?? "GET"
-                let raw = url.path(percentEncoded: true)
-                let path = raw.isEmpty ? "/" : raw
                 var fields: [String: Set<String>]?
-                lazy var operation = Self.operation(request, original: original)
                 var selected: Int?
                 var specificity = -1
                 // Newest first breaks ties. A fallback never hides a more
@@ -275,7 +329,7 @@ final class NetworkInspector: @unchecked Sendable {
                     specificity = rule.specificity
                 }
                 if let selected {
-                    mocks[selected].claimed = true
+                    if mocks[selected].once { mocks[selected].claimed = true }
                     return mocks[selected].stub
                 }
             }
@@ -288,7 +342,11 @@ final class NetworkInspector: @unchecked Sendable {
 
     private func prune() {
         let now = ContinuousClock.now
-        if let current = export, current.expiry <= now { export = nil }
+        if let current = export, current.expiry <= now {
+            expired = current.ids + current.pendingIDs
+            export = nil
+        }
+        if let deadline = upload?.deadline, deadline <= now { upload = nil }
         if !mocks.isEmpty { mocks.removeAll { $0.expires <= now } }
         if let current = throttle, current.expires <= now { throttle = nil }
     }
@@ -300,22 +358,34 @@ final class NetworkInspector: @unchecked Sendable {
     }
 
     func finish(_ start: Start, status: Int, bytes: Int64, error: Int?, shape: String?, ruleID: String?,
-                ruleInstance: UUID? = nil, response: HTTPURLResponse? = nil, data: Data? = nil) {
-        let elapsed = start.time.duration(to: .now).components
-        let millis = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+                ruleInstance: UUID? = nil, response: HTTPURLResponse? = nil, data: Data? = nil,
+                end: ContinuousClock.Instant = .now, throttle: Duration = .zero, mockDelay: Duration = .zero,
+                deferLargeBody: Bool = false) {
+        func milliseconds(_ duration: Duration) -> Double {
+            let elapsed = duration.components
+            return Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+        }
+        let duration = start.origin.time.duration(to: end)
         let responseKind = Self.contentKind(response?.value(forHTTPHeaderField: "Content-Type"))
         // Do not parse JSON or copy application data while holding the
         // trace lock. Completion revalidates the opaque ticket after parsing.
         var details: [String: Any]?
+        var pending: Data?
         var shape = shape
         if let ticket = start.ticket,
-           let (chunks, omission) = lock.withLock({ () -> (Data?, String?)? in
+           let (chunks, omission, bodyLimit, received) = lock.withLock({ () -> (Data?, String?, Int, Int)? in
                guard export?.acceptsResponse(ticket) == true else { return nil }
                return export?.takeChunks(ticket)
            }) {
-            details = RequestExport.response(response, host: start.host, data: data ?? chunks,
-                                             status: status, failed: error != nil)
-            if let omission, data == nil, error == nil { details?["omitted"] = omission }
+            details = HTTPRedaction.response(response, host: start.host, data: data ?? chunks,
+                                             status: status, failed: error != nil, bodyLimit: bodyLimit,
+                                             headerLimit: HTTPRedaction.detailHeaders, deferLargeBody: deferLargeBody)
+            if details?["pending_redaction"] as? Bool == true { pending = data ?? chunks }
+            if let omission, data == nil, error == nil {
+                details?["omitted"] = "\(omission) Received \(received) bytes."
+                details?["original_bytes"] = received
+                details?["body_limit_bytes"] = bodyLimit
+            }
             if let chunks, shape == nil, shouldInspectJSON(start) {
                 shape = Self.shape(chunks, mime: response?.mimeType)
             }
@@ -329,7 +399,9 @@ final class NetworkInspector: @unchecked Sendable {
             serial += 1
             var item: [String: Any] = [
                 "id": serial, "method": start.method, "scheme": start.scheme, "host": start.host, "path": start.path,
-                "time_ms": start.wall, "duration_ms": millis, "bytes": max(0, bytes),
+                "time_ms": start.origin.wall, "duration_ms": milliseconds(duration), "bytes": max(0, bytes),
+                "throttle_ms": milliseconds(throttle), "mock_delay_ms": milliseconds(mockDelay),
+                "remaining_ms": milliseconds(max(.zero, duration - throttle - mockDelay)),
                 "status": status, "mocked": ruleID != nil
             ]
             if let port = start.port, port != (start.scheme == "https" ? 443 : 80) { item["port"] = port }
@@ -339,9 +411,14 @@ final class NetworkInspector: @unchecked Sendable {
             if let error { item["error"] = "URL error \(error)" }
             if let ruleID { item["rule_id"] = ruleID }
             if let shape, inspectJSON, start.schemaEpoch == schemaGeneration { item["shape"] = shape }
-            if let ticket = start.ticket { export?.complete(ticket, event: serial, response: details) }
+            if let ticket = start.ticket {
+                export?.complete(ticket, event: serial, response: details, source: pending,
+                                 cancelled: error == URLError.cancelled.rawValue)
+                if pending != nil { scheduleRedaction() }
+            }
             if events.count >= capacity {
-                if let oldest = events.removeFirst()["id"] as? Int { export?.discard(oldest) }
+                let removed = events.removeFirst()
+                export?.preserve(removed)
                 dropped += 1
             }
             events.append(item)
@@ -349,7 +426,11 @@ final class NetworkInspector: @unchecked Sendable {
     }
 
     private struct Options: Decodable {
-        var id, after, limit, status, delay_ms, ttl_seconds: Int?
+        var id, after, limit, status, delay_ms, ttl_seconds, from_id: Int?
+        var capacity, per_host_capacity, memory_mib, body_limit_kib, offset: Int?
+        var hosts: [String]?
+        var pinned, metadata_only, chunked: Bool?
+        var side, upload_id, chunk: String?
         var method, host, path, body, rule_id, operation_name: String?
         var enabled, paused, once, timeout, offline, inspect_json, include_response: Bool?
         var query_params, request_headers, response_headers: [String: String]?
@@ -362,7 +443,7 @@ final class NetworkInspector: @unchecked Sendable {
     ]
 
     private static func validFields(_ fields: [String: String], headers: Bool) -> Bool {
-        guard fields.count <= 20 else { return false }
+        guard fields.count <= 64 else { return false }
         var names: Set<String> = []
         for (name, value) in fields {
             guard !name.isEmpty, name.utf8.count <= 128, value.utf8.count <= 1024,
@@ -380,44 +461,104 @@ final class NetworkInspector: @unchecked Sendable {
     }
 
     func handle(_ name: String, _ json: String) -> String {
-        // A valid 32 KiB JSON mock plus three field maps may more than
-        // double in size when serialized as an escaped command payload.
-        let argumentLimit = (name == "mock_set" ? 256 : 128) * 1024
+        let argumentLimit = name == "mock_set" ? 12 << 20 : (name == "mock_upload" ? 1 << 20 : 128 << 10)
         guard json.utf8.count <= argumentLimit,
-              let args = try? JSONDecoder().decode(Options.self, from: Data(json.utf8)) else {
-            return #"{"error":"Invalid diagnostics arguments."}"#
+              var args = try? JSONDecoder().decode(Options.self, from: Data(json.utf8)) else {
+            return #"{"error":"Invalid or oversized diagnostics arguments."}"#
         }
-        let result = lock.withLock { () -> [String: Any] in
+        if name == "mock_set", let id = args.upload_id {
+            let bytes = lock.withLock { () -> Data? in
+                prune()
+                guard upload?.id == id, upload?.source == args.from_id, args.body == nil, upload?.bytes.count == args.offset else { return nil }
+                defer { upload = nil }
+                return upload?.bytes
+            }
+            guard let bytes, let body = String(data:bytes, encoding:.utf8) else {
+                return #"{"error":"Mock transfer expired or incomplete."}"#
+            }
+            args.body = body
+        }
+        // Validate away from the shared trace lock, even for multi-megabyte bodies.
+        let mockData = name == "mock_set" ? Data((args.body ?? "{}").utf8) : Data()
+        if name == "mock_set", !mockData.isEmpty {
+            guard mockData.count <= HTTPRedaction.maxBody else {
+                return #"{"error":"Mock body is \#(mockData.count) bytes. Limit is 5242880 bytes."}"#
+            }
+            guard HTTPRedaction.withinJSONBudget(mockData),
+                  (try? JSONSerialization.jsonObject(with: mockData, options:.fragmentsAllowed)) != nil else {
+                return #"{"error":"Invalid or overly complex JSON mock body."}"#
+            }
+        }
+        let chunk = name == "mock_upload" ? args.chunk.flatMap { Data(base64Encoded: $0) } : nil
+        var result = lock.withLock { () -> [String: Any] in
             prune()
+            if (name == "mock_set" || name == "mock_upload"), let id = args.from_id, export?.details(id) == nil {
+                if upload?.id == args.upload_id { upload = nil }
+                return ["error":"Source capture expired, erased or evicted. Capture again."]
+            }
             let delay = args.delay_ms ?? 0
             let ttl = args.ttl_seconds ?? 60
-            guard (0...10_000).contains(delay), (1...300).contains(ttl) else {
-                return ["error": "Use 0–10000 ms delay and 1–300 s lifetime."]
+            let maxTTL = name == "curl_capture" && args.include_response == true ? 1800 : 300
+            guard (0...10_000).contains(delay), (1...maxTTL).contains(ttl) else {
+                return ["error": "Use 0–10000 ms delay and 1–\(maxTTL) s lifetime."]
             }
             switch name {
             case "trace_read": break
             case "curl_capture":
                 guard let enabled = args.enabled else { return ["error": "Specify enabled."] }
-                if !enabled { export = nil; return ["enabled": false, "details_enabled": false] }
-                guard !paused, let host = args.host?.lowercased(), host.utf8.count <= 253,
-                      host.range(of: #"^[a-z0-9][a-z0-9.-]{0,252}\z"#, options: .regularExpression) != nil else {
-                    return ["error": "Resume capture and provide one exact host without a scheme or port."]
+                if !enabled { export = nil; expired = []; return ["enabled": false, "details_enabled": false] }
+                let detail = args.include_response == true
+                let hosts = (args.hosts ?? args.host.map { [$0] } ?? []).map { $0.lowercased() }
+                let capacity = args.capacity ?? (detail ? 64 : 20)
+                let perHost = args.per_host_capacity ?? capacity
+                let memory = args.memory_mib ?? 16
+                let kib = args.body_limit_kib ?? (detail ? 1024 : 16)
+                guard !paused, let host = hosts.first, hosts.count <= (detail ? 8 : 1),
+                      Set(hosts).count == hosts.count, hosts.allSatisfy({ value in
+                          value.utf8.count <= 253 && value.range(of: #"^[a-z0-9][a-z0-9.-]{0,252}\z"#, options:.regularExpression) != nil
+                      }), (1...200).contains(capacity), (1...capacity).contains(perHost),
+                      (4...32).contains(memory), (1...(detail ? 5120 : 16)).contains(kib) else {
+                    return ["error":"Resume capture and choose exact hosts and valid capture limits."]
                 }
-                let includeResponse = args.include_response == true
-                export = RequestExport(host: host, seconds: ttl, includeResponse: includeResponse)
+                expired = []
+                let capture = RequestExport(host:host, seconds:ttl, includeResponse:detail, hosts:hosts,
+                                            capacity:capacity, perHost:perHost, budget:memory << 20, bodyLimit:kib << 10)
+                export = capture
                 schedulePrune(after: ttl)
-                return ["enabled": true, "host": host, "ttl_seconds": ttl, "include_response": includeResponse, "details_enabled": includeResponse]
+                return ["enabled":true, "host":host, "hosts":hosts, "ttl_seconds":ttl, "include_response":detail,
+                        "capture_id":capture.captureID,
+                        "details_enabled":detail, "capacity":capacity, "per_host_capacity":perHost,
+                        "memory_mib":memory, "body_limit_kib":kib]
+            case "network_pin":
+                guard let id = args.id, let pin = args.pinned, export?.pin(id, pin) == true else {
+                    return ["error":"Pin a retained detail before it expires."]
+                }
+                return ["id":id,"pinned":pin]
+            case "network_chunk":
+                guard let id = args.id, let side = args.side, ["request","response"].contains(side),
+                      let offset = args.offset, let item = export?.details(id)?[side] as? [String:Any],
+                      let body = item["body"] as? String, offset >= 0, offset < body.utf8.count else {
+                    return ["error":"Capture expired, evicted or invalid offset."]
+                }
+                return ["body":body,"offset":offset]
             case "network_details":
                 guard let id = args.id, let details = export?.details(id) else {
-                    return ["error": "No details available. Enable response capture for the host and repeat the request before expiry."]
+                    if let id = args.id {
+                        if export?.pendingIDs.contains(id) == true { return ["error":"Body redaction is still in progress."] }
+                        if expired.contains(id) { return ["error":"Capture expired. Capture the request again."] }
+                        if export?.evicted.contains(id) == true { return ["error":"Details evicted by capture limits. Capture the request again."] }
+                    }
+                    return ["error":"No details available. Enable response capture for the host and repeat the request before expiry."]
                 }
                 return details
             case "export_curl":
                 guard let id = args.id, let request = export?.request(id) else {
+                    if let id = args.id, export?.pendingIDs.contains(id) == true { return ["error":"Body redaction is still in progress."] }
                     return ["error": "No request details. Enable cURL for the host and repeat the action before expiry."]
                 }
                 return request
             case "trace_clear":
+                expired = []
                 export = nil
                 events.removeAll(keepingCapacity: true)
                 dropped = 0
@@ -426,7 +567,7 @@ final class NetworkInspector: @unchecked Sendable {
             case "trace_pause":
                 guard let flag = args.paused else { return ["error": "Provide paused."] }
                 if flag != paused { generation += 1 }
-                if flag { export = nil }
+                if flag { export = nil; expired = [] }
                 paused = flag
                 if let inspect = args.inspect_json, inspect != inspectJSON {
                     inspectJSON = inspect
@@ -435,6 +576,24 @@ final class NetworkInspector: @unchecked Sendable {
                         for index in events.indices { events[index].removeValue(forKey: "shape") }
                     }
                 }
+            case "mock_upload":
+                guard let id = args.upload_id, UUID(uuidString:id) != nil, let offset = args.offset else {
+                    return ["error":"Missing upload ID or offset."]
+                }
+                if args.enabled == false {
+                    if upload?.id == id { upload = nil }
+                    return ["discarded":true]
+                }
+                guard let chunk, !chunk.isEmpty, chunk.count <= HTTPRedaction.pageSize else { return ["error":"Invalid mock chunk."] }
+                if offset == 0 {
+                    upload = (id, args.from_id, Data(), .now.advanced(by:.seconds(30)))
+                    schedulePrune(after:30)
+                }
+                guard upload?.id == id, upload?.source == args.from_id, upload?.bytes.count == offset, offset <= HTTPRedaction.maxBody - chunk.count else {
+                    return ["error":"Out-of-order or oversized mock transfer."]
+                }
+                upload?.bytes.append(chunk)
+                return ["offset":offset+chunk.count]
             case "mock_clear":
                 if let expected = args.rule_id {
                     guard mocks.isEmpty || mocks.contains(where: { $0.stub.id == expected }) else {
@@ -442,11 +601,18 @@ final class NetworkInspector: @unchecked Sendable {
                     }
                     mocks.removeAll { $0.stub.id == expected }
                 } else {
+                    upload = nil
                     mocks.removeAll()
                 }
             case "mock_set":
                 let id = args.rule_id ?? UUID().uuidString
-                let input = args.body ?? ""
+                if let enabled = args.enabled {
+                    guard let index = mocks.firstIndex(where: { $0.stub.id == id }), !mocks[index].claimed else {
+                        return ["error":"Choose a live, unconsumed rule ID."]
+                    }
+                    mocks[index].enabled = enabled
+                    break
+                }
                 guard let host = args.host?.lowercased(), let method = args.method?.uppercased(),
                       let path = args.path, let status = args.status,
                       ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].contains(method),
@@ -454,10 +620,8 @@ final class NetworkInspector: @unchecked Sendable {
                       host.range(of: #"^[a-z0-9][a-z0-9.-]{0,252}\z"#, options: .regularExpression) != nil,
                       id.range(of: #"^[a-zA-Z0-9_.-]{1,100}\z"#, options: .regularExpression) != nil,
                       path.hasPrefix("/"), path.utf8.count <= 1024,
-                      !path.contains(where: { $0.isWhitespace || "*?#".contains($0) }),
-                      input.utf8.count <= 32768,
-                      input.isEmpty || (try? JSONSerialization.jsonObject(with: Data(input.utf8), options: .fragmentsAllowed)) != nil else {
-                    return ["error": "Use an exact method, host, path, HTTP status and at most 32 KiB of test JSON."]
+                      !path.contains(where: { $0.isWhitespace || "*?#".contains($0) }) else {
+                    return ["error": "Use an exact method, host, path, HTTP status and at most 5 MiB of test JSON."]
                 }
                 let query = args.query_params ?? [:]
                 let headers = args.response_headers ?? [:]
@@ -465,7 +629,7 @@ final class NetworkInspector: @unchecked Sendable {
                 let operation = args.operation_name
                 guard Self.validFields(query, headers: false), Self.validFields(headers, headers: true),
                       Self.validFields(conditions, headers: true) else {
-                    return ["error": "Invalid query or headers. Use up to 20 safe fields per map."]
+                    return ["error": "Invalid query or headers. Use up to 64 safe fields per map."]
                 }
                 if let operation, operation.range(of: #"^[_A-Za-z][_0-9A-Za-z]{0,127}\z"#, options: .regularExpression) == nil {
                     return ["error": "Use a valid GraphQL operation name up to 128 characters."]
@@ -478,16 +642,18 @@ final class NetworkInspector: @unchecked Sendable {
                 guard !mocks.contains(where: { $0.stub.id == id && !sameRoute($0) }) else {
                     return ["error": "A different route already uses this rule ID."]
                 }
+                let body = method == "HEAD" || [204, 205, 304].contains(status) ? Data() : mockData
+                let otherBytes = mocks.filter { !sameRoute($0) }.reduce(0) { $0 + $1.stub.data.count }
+                guard otherBytes + body.count <= Self.mockBudget else { return ["error":"Combined mock bodies exceed 16 MiB."] }
                 if let index = mocks.firstIndex(where: sameRoute) {
                     mocks.remove(at: index)
                 } else if mocks.count >= 20 {
-                    guard let index = mocks.lastIndex(where: { !$0.active }) else {
+                    guard let index = mocks.lastIndex(where: { $0.once && $0.claimed }) else {
                         return ["error": "At most 20 response rules can be active at once."]
                     }
                     mocks.remove(at: index)
                 }
-                let body = method == "HEAD" || [204, 205, 304].contains(status) ? "" : (args.body ?? "{}")
-                let stub = Stub(id: id, status: status, headers: headers, data: Data(body.utf8),
+                let stub = Stub(id: id, status: status, headers: headers, data: body,
                                 failure: args.timeout == true ? .timedOut : nil, delay: delay)
                 let rule = Rule(method: method, host: host, path: path, query: query,
                                 requestHeaders: requestHeaders, operation: operation, stub: stub,
@@ -509,13 +675,26 @@ final class NetworkInspector: @unchecked Sendable {
             var state: [String: Any] = [
                 "events": rows, "cleared_through": clearedThrough, "dropped": dropped, "paused": paused, "inspect_json": inspectJSON,
                 "observer_installed": NetworkTransport.observerInstalled, "advanced_matchers": true,
+                "large_bodies": true, "expired_ids":expired,
                 "details_enabled": export?.includeResponse == true,
                 "details_ids": export?.includeResponse == true ? export?.ids ?? [] : [],
                 "coverage": "Simulator URLSession HTTP(S) tasks since launch. Redirects are combined. Opt-in details support data task callbacks and compatible async tasks. Delegate streams may lack bodies. Background sessions, WebKit, sockets and custom transports may be absent.",
                 "delay_ms": throttle?.delay ?? 0, "offline": throttle?.offline ?? false
             ]
             if let export {
+                state["capture_id"] = export.captureID
                 state["curl_host"] = export.host
+                state["curl_hosts"] = export.hosts
+                state["capacity"] = export.capacity
+                state["per_host_capacity"] = export.perHost
+                state["body_limit_kib"] = export.bodyLimit >> 10
+                state["memory_mib"] = export.budget >> 20
+                if name == "trace_read", dropped > 0 { state["retained_events"] = export.retainedEvents }
+                state["retained_bytes"] = export.retained
+                state["pinned_ids"] = export.pins
+                state["pending_ids"] = export.pendingIDs
+                state["evicted_ids"] = export.evicted
+                state["capture_rejected"] = export.rejected
                 state["curl_ids"] = export.ids
                 state["curl_seconds"] = max(1, Int(ContinuousClock.now.duration(to: export.expiry).components.seconds) + 1)
             }
@@ -524,7 +703,26 @@ final class NetworkInspector: @unchecked Sendable {
             state["mock"] = summaries.first
             return state
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: result) else {
+        // Legacy peers still receive small inline messages. New peers fetch
+        // larger strings by byte range outside the trace lock.
+        if name == "network_chunk", var body = result["body"] as? String, let offset = args.offset {
+            let total = body.utf8.count
+            let end = min(total, offset + HTTPRedaction.pageSize)
+            let encoded = body.withUTF8 { bytes in Data(bytes[offset..<end]).base64EncodedString() }
+            result = ["offset":offset, "total":total, "chunk":encoded]
+        } else if name == "network_details" || name == "export_curl" {
+            for side in name == "network_details" ? ["request","response"] : [""] {
+                guard var message = side.isEmpty ? result : result[side] as? [String:Any],
+                      let body = message["body"] as? String else { continue }
+                if args.metadata_only == true || (args.chunked == true && body.utf8.count > 128 * 1024) {
+                    message["body_bytes"] = body.utf8.count
+                    message["paged"] = true
+                    message.removeValue(forKey:"body")
+                    if side.isEmpty { result = message } else { result[side] = message }
+                }
+            }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject:result, options:.withoutEscapingSlashes) else {
             return #"{"error":"Unable to encode diagnostics."}"#
         }
         return String(decoding: data, as: UTF8.self)

@@ -20,6 +20,21 @@ private actor MatrixInspector: MCPInspecting {
     var failOnSecondRead = false
     var followsAppearance = true
     var status = ""
+    var login: String?
+    var recreates = false
+    var timeout = false
+    var traitMode: String?
+
+    func simulateTraits(_ mode: String) {
+        traitMode = mode
+        useSystemLanguage()
+    }
+    func localLogin(recreates: Bool = false, timeout: Bool = false) {
+        useSystemLanguage()
+        login = "Giriş Yap"
+        self.recreates = recreates
+        self.timeout = timeout
+    }
 
     init(android: Bool = false, device: String? = nil, controls: Bool = true, access: MCPAccess = .full) {
         self.access = access
@@ -82,17 +97,37 @@ private actor MatrixInspector: MCPInspecting {
         case .describeScreen:
             reads += 1
             if reads == 2 && failOnSecondRead { throw InspectorError.unavailable("fixture screen lost") }
+            if reads == 2 && timeout { throw ToolError("Timed out waiting for test fixture.") }
             let sample = InspectorSample().screen
+            var roots = sample.roots
+            if let login {
+                var label = ViewDescription(id: recreates && reads > 1 ? 701 : 700, className: "UILabel",
+                    frame: sample.roots[0].frame, isHidden: false, alpha: 1, clipsToBounds: false)
+                label.text = login
+                label.accessibilityIdentifier = "action.login"
+                roots = [label]
+            }
             let android = app.platform == .android
             let theme = android ? (night == "yes" ? "dark" : "light") : (display["appearance"] ?? "")
             let category = display["content_size"] == "large" ? "L" : "XXXL"
-            let screen = ScreenDescription(appName: sample.appName, bundleIdentifier: sample.bundleIdentifier,
+            var screen = ScreenDescription(appName: sample.appName, bundleIdentifier: sample.bundleIdentifier,
                 screenSize: sample.screenSize, scale: sample.scale, orientation: sample.orientation,
                 appearance: followsAppearance ? theme : "light", contentSizeCategory: android ? scale + "x" : category,
-                topViewController: sample.topViewController, roots: sample.roots, viewCount: 5, isTruncated: false)
+                topViewController: sample.topViewController, roots: roots, viewCount: 5, isTruncated: false)
+            if let traitMode {
+                var traits = ScreenTraitSummary(rootDirection: direction == .rightToLeft ? "RTL" : "LTR")
+                traits.truncated = traitMode == "truncated"
+                traits.hasSwiftUIHost = traitMode == "hosting"
+                if traitMode == "mixed", direction == .rightToLeft {
+                    traits.differentDirection = 1
+                    traits.forcedLTR = 1
+                }
+                screen.traits = traits
+            }
             return .screenDescription(screen)
         case .setLocalizationOverride(let request):
             language = request.language
+            if login != nil { login = recreates && language == nil ? "Giriş Yap" : "Log in" }
             direction = request.layoutDirectionMode
         case .localizationState: break
         default: throw ToolError("Unexpected command")
@@ -106,6 +141,66 @@ private actor MatrixInspector: MCPInspecting {
 
 final class MatrixTests: XCTestCase {
     private var checks: JSONValue { ["checks": [["id": "product_title", "rule": "noTruncation"]]] }
+
+    func testMixedDirectionAndSwiftUIBoundaryCannotCreditRTLChecks() async throws {
+        for mode in ["mixed", "hosting"] {
+            let mock = MatrixInspector(controls: false)
+            await mock.simulateTraits(mode)
+            let result = await mock.toolbox().call("run_ui_matrix", arguments: ["rtl":true, "config":checks])
+            let row = try XCTUnwrap(result?.structuredContent?["results"]?.arrayValue?.first)
+            XCTAssertEqual(row["requestedDirection"], "RTL")
+            XCTAssertEqual(row["observedDirection"], "RTL")
+            XCTAssertEqual(row["partial"], true)
+            XCTAssertEqual(row["audit"]?["passed"], 0)
+            XCTAssertEqual(row["audit"]?["skipped"], 1)
+            XCTAssertEqual(result?.structuredContent?["restored"], true)
+        }
+    }
+
+    func testIncompleteTraitObservationCannotVerifyRestoration() async throws {
+        let mock = MatrixInspector(controls: false)
+        await mock.simulateTraits("truncated")
+        let result = await mock.toolbox().call("run_ui_matrix", arguments: ["rtl":true])
+        let data = try XCTUnwrap(result?.structuredContent)
+        XCTAssertEqual(data["restored"], false)
+        XCTAssertEqual(data["uiRestorationVerified"], false)
+        XCTAssertEqual(data["partialRestoration"], true)
+        XCTAssertEqual(data["relaunchRequired"], .null)
+    }
+
+    func testRestoringSettingsAloneCannotClaimUIRestoration() async throws {
+        for tool in ["run_ui_matrix", "test_localizations"] {
+            let mock = MatrixInspector(controls: false)
+            await mock.localLogin()
+            let result = await mock.toolbox().call(tool, arguments: ["languages":["en"]])
+            let data = try XCTUnwrap(result?.structuredContent)
+            XCTAssertEqual(data["settingsRestored"], true)
+            XCTAssertEqual(data["uiRestorationVerified"], false)
+            XCTAssertEqual(data["restored"], false)
+            XCTAssertEqual(data["partial"], true)
+            XCTAssertFalse(result?.text.contains("Giriş Yap") == true)
+            XCTAssertFalse(result?.text.contains("Log in") == true)
+        }
+    }
+
+    func testScreenRecreationVerifiesActualTextRatherThanViewID() async throws {
+        let mock = MatrixInspector()
+        await mock.localLogin(recreates: true)
+        let result = await mock.toolbox().call("run_ui_matrix", arguments: ["languages":["en"]])
+        XCTAssertEqual(result?.structuredContent?["uiRestorationVerified"], true)
+        XCTAssertEqual(result?.structuredContent?["restored"], true)
+    }
+
+    func testTimeoutRestoresOriginalSettingsEvenIfVisibleTextRemainsChanged() async throws {
+        let mock = MatrixInspector()
+        await mock.localLogin(timeout: true)
+        let result = await mock.toolbox().call("test_localizations", arguments: ["languages":["en"]])
+        XCTAssertEqual(result?.isError, true)
+        XCTAssertTrue(result?.text.contains("Timed out") == true)
+        XCTAssertTrue(result?.text.contains("visible") == true)
+        let language = await mock.language
+        XCTAssertNil(language)
+    }
 
     func testMatrixRunsSavedChecksAndRestoresLanguageDirectionAndAllThreeDisplaySettings() async throws {
         let mock = MatrixInspector()
@@ -144,6 +239,8 @@ final class MatrixTests: XCTestCase {
         XCTAssertEqual(row["audit"]?["violations"], 0)
         XCTAssertEqual(row["audit"]?["passed"], 0)
         XCTAssertEqual(row["requested"]?["appearance"], "dark")
+        XCTAssertEqual(row["simulatorAppearance"], "dark")
+        XCTAssertEqual(row["observedAppearance"], "light")
         XCTAssertEqual(row["appearance"], "light")
         XCTAssertTrue(row["label"]?.stringValue?.contains("dark requested, light shown") == true)
         XCTAssertEqual(row["observedAudit"]?["violations"], 1)

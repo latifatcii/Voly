@@ -18,10 +18,13 @@ final class AppCoordinator {
     private var hotkey: GlobalHotkey?
     private var simulatorHotkey: FrontmostAppHotkey?
     private var attachmentObservation: Task<Void, Never>?
+    private var focusObservation: Task<Void, Never>?
+    private let focusProvider: (([SimDevice]) -> String?)?
     private var relaunchInFlight = false
     private let updates = UpdateController()
 
-    init(session: InspectorSession) {
+    init(session: InspectorSession, focusProvider: (([SimDevice]) -> String?)? = nil) {
+        self.focusProvider = focusProvider
         self.session = session
         self.window = InspectorWindowController(session: session)
         // Docks next to an Android emulator window too, when one is in front.
@@ -116,6 +119,8 @@ final class AppCoordinator {
     }
 
     func showInspector() {
+        guard !window.isVisible else { return }
+        session.inspectorDidShow()
         attachment.start()
         let simFrame = locator.frontmostSimulatorFrame()
         let seed = AttachmentCalculator.attach(
@@ -131,15 +136,45 @@ final class AppCoordinator {
         simulators.isInspectorVisible = true
         Task { @MainActor [weak self] in await self?.simulators.refresh() }
         startObservingAttachment()
-        // Showing Voly means "I want to look at something": start in pick
-        // mode so the next click on a simulator selects a view. Hiding
-        // leaves it again (see `exitInteractiveModes`).
-        Task { @MainActor [weak self] in
-            guard self?.session.wantsAutomaticPicking == true else { return }
-            #if DEBUG
-            if ScriptedRun.simulators != nil, ProcessInfo.processInfo.environment["VOLY_DIAGNOSTICS_TESTS"] == "1" { return }
-            #endif
-            await self?.session.enterPickMode(announceMissingAccessibility: false)
+        startFollowingDevice()
+    }
+
+    /// Two windows can share a frame, and a Device Hub tab can switch
+    /// devices without moving at all. Observe identity separately from
+    /// docking, only while the panel is visible.
+    private func startFollowingDevice() {
+        focusObservation?.cancel()
+        focusObservation = Task { @MainActor [weak self] in
+            var first = true
+            var previous: DeviceWindowFocus?
+            while let self, !Task.isCancelled {
+                let devices = self.simulators.simulators.map(\.device)
+                let focused: DeviceWindowFocus
+                if let provider = self.focusProvider {
+                    focused = provider(devices).map(DeviceWindowFocus.simulator) ?? .unidentifiedSimulator
+                } else {
+                    focused = await Task.detached(priority: .userInitiated) { [locator = self.locator] in
+                        locator.focusedDevice(among: devices)
+                    }.value
+                }
+                guard !Task.isCancelled, self.window.isVisible else { return }
+                if first || previous != focused {
+                    self.session.followDevice(focused)
+                    previous = focused
+                }
+                if first {
+                    first = false
+                    #if DEBUG
+                    let diagnostic = ScriptedRun.simulators != nil && ProcessInfo.processInfo.environment["VOLY_DIAGNOSTICS_TESTS"] == "1"
+                    #else
+                    let diagnostic = false
+                    #endif
+                    if self.session.wantsAutomaticPicking && !diagnostic {
+                        await self.session.enterPickMode(announceMissingAccessibility: false)
+                    }
+                }
+                do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            }
         }
     }
 
@@ -157,9 +192,9 @@ final class AppCoordinator {
     /// NSEvent monitor would keep running with no way for the user to toggle
     /// them off.
     private func exitInteractiveModes() {
-        Task { @MainActor [weak self] in
-            await self?.session.exitPickMode()
-        }
+        focusObservation?.cancel()
+        focusObservation = nil
+        session.inspectorDidHide()
     }
 
     func quit() {
@@ -278,7 +313,7 @@ final class AppCoordinator {
                         cont.resume()
                     }
                 }
-                guard let self else { return }
+                guard !Task.isCancelled, let self, self.window.isVisible else { return }
                 guard let result = self.attachment.currentResult,
                       result.edge != .detached,
                       !self.window.userHasDetached

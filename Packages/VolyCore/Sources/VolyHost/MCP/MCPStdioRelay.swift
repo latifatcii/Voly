@@ -9,7 +9,7 @@ public enum MCPStdio {
         signal(SIGPIPE, SIG_IGN)
         let output = Output(onClose: onClose)
         let inFlight = DispatchGroup()
-        let reader = LineReader(fd: STDIN_FILENO, limit: 8 << 20)
+        let reader = LineReader(fd: STDIN_FILENO, limit: 16 << 20)
         while let line = try? reader.next() {
             guard line.contains(where: { !MCPSocketListener.whitespace.contains($0) }) else { continue }
             inFlight.enter()

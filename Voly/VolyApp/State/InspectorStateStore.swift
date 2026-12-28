@@ -25,6 +25,7 @@ final class InspectorStateStore {
     var connectionStatus: ConnectionStatus = .disconnected
     var hierarchy: HierarchySnapshot?
     var selectedViewID: ObjectID?
+    // A peer switch or relaunch must not discard the inspector’s pick intent.
     var pickModeActive = false
     /// IDs whose DisclosureGroup in the hierarchy browser is open. Owned here
     /// (rather than on each NodeRow's @State) so `expandAncestors(of:)` can
@@ -51,7 +52,6 @@ final class InspectorStateStore {
     func resetForNewAgent() {
         hierarchy = nil
         selectedViewID = nil
-        pickModeActive = false
         expandedNodeIDs = []
         propertyBag = nil
         constraints = []

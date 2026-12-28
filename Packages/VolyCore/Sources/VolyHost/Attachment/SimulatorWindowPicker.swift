@@ -11,13 +11,16 @@ public struct OnScreenWindow: Equatable, Sendable {
     public let bounds: CGRect
     /// The window server's number for it, the one `NSWindow.order(_:relativeTo:)` takes.
     public let number: Int
+    /// Populated only for the simulator processes during focus resolution.
+    let title: String?
 
-    public init(ownerPID: pid_t, layer: Int, alpha: Double, bounds: CGRect, number: Int = 0) {
+    public init(ownerPID: pid_t, layer: Int, alpha: Double, bounds: CGRect, number: Int = 0, title: String? = nil) {
         self.ownerPID = ownerPID
         self.layer = layer
         self.alpha = alpha
         self.bounds = bounds
         self.number = number
+        self.title = title
     }
 }
 
@@ -50,6 +53,10 @@ public enum SimulatorWindowPicker {
 
     /// On-screen windows of the current Space, front to back.
     public static func onScreenWindows() -> [OnScreenWindow] {
+        onScreenWindows(titlesFor: [])
+    }
+
+    static func onScreenWindows(titlesFor simulatorPIDs: Set<pid_t>) -> [OnScreenWindow] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
         return raw.compactMap { entry in
@@ -62,7 +69,8 @@ public enum SimulatorWindowPicker {
                 layer: entry[kCGWindowLayer as String] as? Int ?? 0,
                 alpha: entry[kCGWindowAlpha as String] as? Double ?? 1,
                 bounds: bounds,
-                number: entry[kCGWindowNumber as String] as? Int ?? 0
+                number: entry[kCGWindowNumber as String] as? Int ?? 0,
+                title: simulatorPIDs.contains(pid) ? entry[kCGWindowName as String] as? String : nil
             )
         }
     }

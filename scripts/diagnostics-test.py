@@ -88,7 +88,7 @@ def inspect(app):
         assert sorted(e["path"] for e in initial["events"]) == sorted(["/early", "/launch", "/temporary", "/async", "/ready"])
         print("  attached and verified startup on a previously uninstrumented simulator app", flush=True)
     status = call("diagnostics_status")["structuredContent"]
-    assert status["tools"] >= 63 and status["calls"][0]["name"] == "diagnostics_status"
+    assert status["tools"] >= 64 and status["calls"][0]["name"] == "diagnostics_status"
     print("  live MCP tools", status["tools"], flush=True)
     state = call("get_app_state", app)["structuredContent"]
     assert all(state["permissions"].values()) and state["simulator"]

@@ -22,3 +22,16 @@ For an export check, select the host, choose **Capture cURL…**, then tap **POS
 For schema checks, enable JSON key inspection before the request. A real callback response should show `{"test":"string"}`. Turning inspection off clears retained key names. For an opt-out check, launch with `VOLY_DISABLE_NETWORK=1` and confirm hierarchy inspection still works while network commands report the disabled feature.
 
 Clear test rules and throttling, restore the previous simulator integration setting, then stop the server with Control-C.
+
+## Large exchange regression
+
+Set `VOLY_TEST_BULK=1` when building this fixture. Both the loopback server and the build read `VOLY_TEST_PORT`. The **Request /orders** button will then send five concurrent requests using URLSession. Each response has a known byte length and ends with a Turkish sentinel. The body sizes, query counts and header counts are generated locally.
+
+Use the isolated Debug host setup in [DIAGNOSTICS.md](../../../DIAGNOSTICS.md), with this fixture as the only allowed app. Run the startup smoke check first. From the repository root run `python3 scripts/network-bulk-test.py` with each argument below in order.
+
+1. `begin` clears previous fixture rules and enables explicit detail capture. Press **Request /orders** and wait for all five rows.
+2. `inspect` verifies the complete filtered bodies, pages, JSONPath, search, cURL and HAR in memory. It pins one event and installs three rules. Press the same button again.
+3. `mocked` checks the conditional rule, fallback, second endpoint, status-only hit, custom headers, comparison and single-rule removal. It installs the 5 MiB edited mock. Press the button once more.
+4. `finish` checks that the original endpoint is real again, the large mock has the edited last field and old detail IDs are invalid after erasure. It also checks that rule 21 is rejected without changing the first 20. Use `clean` to clean the fixture after an interrupted run.
+
+Build without `VOLY_TEST_BULK` for the independent `scripts/network-details-test.py` flow.

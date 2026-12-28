@@ -225,6 +225,17 @@ struct InspectionLabPanel: View {
                         Text(row["label"]?.stringValue ?? "").font(VolyTheme.small).fixedSize(horizontal: false, vertical: true)
                         VolyChip(text: failed > 0 ? "\(failed) failed" : partial ? "Partial" : "Complete",
                                  color: failed > 0 ? VolyTheme.danger : partial ? VolyTheme.warning : VolyTheme.ok)
+                        if let requested = row["requested"]?["appearance"]?.stringValue,
+                           let simulator = row["simulatorAppearance"]?.stringValue,
+                           let shown = row["observedAppearance"]?.stringValue {
+                            Text("Requested \(requested) · device \(simulator) · app \(shown)")
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let direction = row["requestedDirection"]?.stringValue,
+                           let observed = row["observedDirection"]?.stringValue {
+                            Text("Requested \(direction) · app \(observed)")
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         Text(row["audit"]?["summary"]?.stringValue ?? "").foregroundStyle(VolyTheme.dim)
                             .fixedSize(horizontal: false, vertical: true)
                         if let observed = row["observedAudit"]?["summary"]?.stringValue {
@@ -296,6 +307,13 @@ struct InspectionLabPanel: View {
                     timeline(samples)
                 }
                 if let rows = result.structuredContent?["results"]?.arrayValue {
+                    if let verified = result.structuredContent?["uiRestorationVerified"]?.boolValue,
+                       result.structuredContent?["settingsRestored"] == true {
+                        let complete = verified && result.structuredContent?["restored"] == true
+                        Text(complete ? "Settings and visible content restored" : "Settings restored · check visible content")
+                            .foregroundStyle(complete ? VolyTheme.ok : VolyTheme.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     matrixResults(rows, result)
                 }
                 HStack {

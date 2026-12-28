@@ -214,7 +214,7 @@ final class MCPToolboxTests: XCTestCase {
         XCTAssertEqual(changing, ["set_property", "set_constraint", "navigate", "set_language", "open_url",
                                   "set_user_default", "relaunch_app", "test_localizations",
                                   "apply_source_change", "undo_changes", "redo_changes", "run_ui_matrix", "device_control",
-                                  "trace_pause", "trace_clear", "curl_capture", "network_capture", "network_repeat", "network_save_filter", "trace_mark", "capture_launch", "mock_set", "mock_clear",
+                                  "trace_pause", "trace_clear", "curl_capture", "network_capture", "network_pin", "network_repeat", "network_save_filter", "trace_mark", "capture_launch", "mock_set", "mock_clear",
                                   "throttle", "response_contract", "run_scenario", "save_link"])
         XCTAssertEqual(Set(MCPToolbox.definitions.map(\.name)).count, MCPToolbox.definitions.count)
     }
@@ -1310,6 +1310,22 @@ extension MCPToolboxTests {
         }
     }
 
+    func testScenarioLeavesDisabledRulesAlone() async throws {
+        _ = useDiagnostics()
+        inspector.answer = { command,_ in
+            guard case .debugAction(let action) = command else { return .ack }
+            let reply: JSONValue = ["mocks":[["rule_id":"keep","active":false,"enabled":false]]]
+            return .debugResult(.init(name:action.name,payload:String(decoding:reply.encoded(),as:UTF8.self)))
+        }
+        let result = try await call("run_scenario",["method":"GET","host":"local.test","path":"/orders",
+                                                   "status":500,"accessibility_id":"cart.title","timeout_ms":250])
+        XCTAssertTrue(result.isError)
+        XCTAssertTrue(result.text.contains("disabled"))
+        for entry in inspector.sent {
+            if case .debugAction(let action) = entry.command { XCTAssertEqual(action.name,"trace_read") }
+        }
+    }
+
     func test_scenario_requires_its_own_event_and_cleans_up_on_timeout() async throws {
         let agent = useDiagnostics(produceHit: false)
         let result = try await call("run_scenario",["method":"GET","host":"local.test","path":"/orders",
@@ -1731,5 +1747,191 @@ extension MCPToolboxTests {
         XCTAssertFalse(engine.matches(["id":2,"response_kind":"json","http_version":"h2"]))
         XCTAssertFalse(engine.matches(["id":2,"request_kind":"json","request_bytes":1024,"http_version":"h2"]))
         XCTAssertFalse(engine.matches(["id":2,"response_kind":"json","request_bytes":1025]))
+    }
+}
+
+extension MCPToolboxTests {
+    func testNetworkMetadataCountAndHARRequestSize() async throws {
+        capturedAgent()
+        let reply = try await call("network_search", ["text":"500"])
+        XCTAssertEqual(reply.structuredContent?["matched_exchange_count"],1)
+        XCTAssertEqual(reply.structuredContent?["occurrence_count"],0)
+        XCTAssertEqual(reply.structuredContent?["count"],1)
+        XCTAssertEqual(reply.structuredContent?["matches"]?.arrayValue?.first?["hits"],[])
+        let row: JSONValue = ["id":1,"method":"POST","request_bytes":9068]
+        let archive = NetworkArchive.har([row], details:[1:["request":["body":.string(String(repeating:"a",count:8888))]]])
+        XCTAssertEqual(archive["log"]?["entries"]?.arrayValue?.first?["request"]?["bodySize"],9068)
+    }
+}
+
+extension MCPToolboxTests {
+    func testSearchUnionsUncapturedAndRetainedStatusWithoutDuplicates() async throws {
+        _ = useDiagnostics()
+        inspector.allowsNetworkDetails = true
+        inspector.answer = { command, _ in
+            guard case .debugAction(let action) = command else { return .ack }
+            let reply: JSONValue = action.name == "trace_read" ?
+                ["details_enabled":true,"details_ids":[7,8],
+                 "retained_events":[["id":7,"status":529],["id":8,"status":529],["id":5,"status":529]],
+                 "events":[["id":8,"status":529],["id":9,"status":529]]] :
+                ["id":try JSONValue.parse(Data(action.payload.utf8))["id"] ?? 0,"request":[:],"response":[:]]
+            return .debugResult(.init(name:action.name,payload:String(decoding:reply.encoded(),as:UTF8.self)))
+        }
+        for args: JSONValue in [["text":"529"],["text":"529","fields":["status"]],["text":"529","fields":["responseBody","status"]]] {
+            let reply = try await call("network_search",args)
+            XCTAssertEqual(reply.structuredContent?["matched_exchange_count"],3)
+            XCTAssertEqual(reply.structuredContent?["occurrence_count"],0)
+            XCTAssertEqual(reply.structuredContent?["matches"]?.arrayValue?.compactMap { $0["id"]?.intValue },[7,8,9])
+        }
+    }
+
+    func testExchangeSearchFieldCountAndLimits() async throws {
+        capturedAgent()
+        let cases: [(JSONValue,Int64,Int64,Bool)] = [
+            (["text":"POST","fields":["method"]],2,0,false),
+            (["text":"500","fields":["status"]],1,0,false),
+            (["text":"fixture.test","fields":["url"]],2,2,false),
+            (["text":"one two","fields":["query"]],2,2,false),
+            (["text":"X-Example","fields":["responseHeaders"]],2,2,false),
+            (["text":"json","fields":["requestHeaders"]],2,2,false),
+            (["text":"count","fields":["responseBody"]],2,2,false),
+            (["text":"items","fields":["requestBody","responseBody"]],2,4,false),
+            (["text":"Items","fields":["responseBody"],"case_sensitive":true],0,0,false),
+            (["text":"doesnotexist"],0,0,false),
+            (["text":"^5[0-9]{2}$|items","mode":"regex","fields":["status","responseBody"]],2,2,false),
+            (["text":"*ite?s*","mode":"wildcard","fields":["requestBody"]],2,2,false),
+            (["text":"items","fields":["requestBody","responseBody"],"limit":3],2,3,true),
+            (["text":"POST","fields":["method"],"limit":1],1,0,true),
+            (["text":"POST","fields":["method"],"limit":2],2,0,false)
+        ]
+        for (input,rows,hits,truncated) in cases {
+            let result = try await call("network_search",input)
+            let data = try XCTUnwrap(result.structuredContent)
+            XCTAssertEqual(data["matched_exchange_count"],.int(rows),"\(input)")
+            XCTAssertEqual(data["occurrence_count"],.int(hits),"\(input)")
+            XCTAssertEqual(data["truncated"],.bool(truncated),"\(input)")
+            let results = data["matches"]?.arrayValue ?? []
+            XCTAssertEqual(results.count,Int(rows))
+            XCTAssertEqual(results.reduce(0) { $0 + ($1["hits"]?.arrayValue?.count ?? 0) },Int(hits))
+            if input["mode"] == "regex" {
+                XCTAssertEqual(results.last?["fields"],["response.body","response.status"])
+            }
+        }
+    }
+
+    func testPartialTransfersAndRevocationNeverDeliverBody() async throws {
+        _ = useDiagnostics()
+        for failure in ["corrupt","revoked","mismatch"] {
+            inspector.allowsNetworkDetails = true
+            inspector.answer = { [weak inspector] command, _ in
+                guard case .debugAction(let action) = command else { return .ack }
+                let reply: JSONValue
+                if action.name == "network_details" {
+                    reply = ["id":4,"request":["method":"GET"],"response":["paged":true,"body_bytes":5]]
+                } else {
+                    if failure == "revoked" { inspector?.allowsNetworkDetails = false }
+                    reply = ["total":5,"offset":failure == "mismatch" ? 3 : 0,
+                             "chunk":failure == "corrupt" ? "abc!" : "dm9seSE="]
+                }
+                return .debugResult(.init(name:action.name,payload:String(decoding:reply.encoded(),as:UTF8.self)))
+            }
+            let result = try await call("network_details",["id":4])
+            XCTAssertTrue(result.isError,failure)
+            XCTAssertNil(result.structuredContent?["response"])
+        }
+    }
+
+    func testRevokedCaptureStartIsRolledBack() async throws {
+        _ = useDiagnostics()
+        inspector.allowsNetworkDetails = true
+        inspector.answer = { [weak inspector] command,_ in
+            guard case .debugAction(let a) = command else { return .ack }
+            if a.name == "curl_capture" { inspector?.allowsNetworkDetails = false }
+            return .debugResult(.init(name:a.name,payload:#"{"details_enabled":true,"large_bodies":true}"#))
+        }
+        let result = try await call("network_capture",["enabled":true,"host":"fixture.test"])
+        XCTAssertTrue(result.isError)
+        let enabled = try inspector.sent.compactMap { entry -> Bool? in
+            guard case .debugAction(let action) = entry.0, action.name == "curl_capture" else { return nil }
+            return try JSONValue.parse(Data(action.payload.utf8))["enabled"]?.boolValue
+        }
+        XCTAssertEqual(enabled,[true,false])
+    }
+}
+
+extension MCPToolboxTests {
+    func testExplicitBodyIsRequiredToReplaceOmittedCapture() async throws {
+        _ = useDiagnostics()
+        inspector.allowsNetworkDetails = true
+        inspector.answer = { command,_ in
+            guard case .debugAction(let action) = command else { return .ack }
+            let result: JSONValue = action.name == "network_details"
+                ? ["id":1,"request":["method":"POST","url":"https://fixture.test/orders"],
+                   "response":["status":200,"omitted":"Body is 5242881 bytes, exceeding the 5242880-byte limit."]]
+                : try JSONValue.parse(Data(action.payload.utf8))
+            return .debugResult(.init(name:action.name,payload:String(decoding:result.encoded(),as:UTF8.self)))
+        }
+        for args: JSONValue in [["from_id":1],["from_id":1,"json_path":"$.name","value":"x"],
+                                ["from_id":1,"body":"{}","path":"/other"],["from_id":1,"body":"{}","host":"other.test"],
+                                ["from_id":1,"body":"{}","json_path":"$.x","value":0]] {
+            let invalid = try await call("mock_set",args)
+            XCTAssertTrue(invalid.isError)
+        }
+        for body in ["",#"{"last":"değiş"}"#] {
+            let result = try await call("mock_set",["from_id":1,"body":.string(body)])
+            XCTAssertFalse(result.isError)
+            XCTAssertEqual(result.structuredContent?["from_id"],1)
+            XCTAssertEqual(result.structuredContent?["body"],.string(body))
+            XCTAssertEqual(result.structuredContent?["path"],"/orders")
+        }
+    }
+
+    func testMetadataAndHeaderSearchSkipBodyTransport() async throws {
+        capturedAgent()
+        for fields: JSONValue in [["method"],["status"],["query"],["requestHeaders"],["responseHeaders"]] {
+            let begin = inspector.sent.count
+            let result = try await call("network_search",["text":"test","fields":fields])
+            XCTAssertFalse(result.isError)
+            for entry in inspector.sent.dropFirst(begin) {
+                guard case .debugAction(let action) = entry.command else { continue }
+                XCTAssertNotEqual(action.name,"network_chunk")
+                if action.name == "network_details" {
+                    XCTAssertEqual(try JSONValue.parse(Data(action.payload.utf8))["metadata_only"],true)
+                }
+            }
+        }
+    }
+
+    func testCurlRevocationAndCancelledMockTransferAreRolledBack() async throws {
+        _ = useDiagnostics()
+        inspector.allowsRequestExport = true
+        inspector.answer = { [weak inspector] command,_ in
+            guard case .debugAction(let action) = command else { return .ack }
+            let args = try JSONValue.parse(Data(action.payload.utf8))
+            let reply: JSONValue
+            switch action.name {
+            case "curl_capture":
+                inspector?.allowsRequestExport = false
+                reply = args
+            case "trace_read": reply = ["large_bodies":true]
+            case "mock_upload":
+                inspector?.allowsNetworkChanges = false
+                reply = ["offset":.int(Int64(HTTPRedaction.pageSize))]
+            default: reply = args
+            }
+            return .debugResult(.init(name:action.name,payload:String(decoding:reply.encoded(),as:UTF8.self)))
+        }
+        let capture = try await call("curl_capture",["enabled":true,"host":"fixture.test"])
+        XCTAssertTrue(capture.isError)
+        let body = "\"" + String(repeating:"x",count:HTTPRedaction.pageSize) + "\""
+        let rule = try await call("mock_set",["host":"fixture.test","path":"/orders","method":"POST","status":200,"body":.string(body)])
+        XCTAssertTrue(rule.isError)
+        var stopped = [String]()
+        for entry in inspector.sent {
+            guard case .debugAction(let action) = entry.command else { continue }
+            XCTAssertNotEqual(action.name,"mock_set")
+            if try JSONValue.parse(Data(action.payload.utf8))["enabled"] == false { stopped.append(action.name) }
+        }
+        XCTAssertEqual(stopped,["curl_capture","mock_upload"])
     }
 }

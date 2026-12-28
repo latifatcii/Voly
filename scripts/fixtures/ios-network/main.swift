@@ -24,6 +24,31 @@ private enum Requests {
         }.resume()
     }
 
+    // Exercise several real URLSession requests without any Voly dependency.
+    static func bulk() {
+        for (name, size) in [("search/widgets",300270), ("search/filters",246212),
+                             ("search/color-option-groups",1024), ("demeter",131072), ("large",5242880)] {
+            var parts = URLComponents(url:url(name),resolvingAgainstBaseURL:false)!
+            let count = name == "search/filters" ? 28 : 21
+            parts.queryItems = [URLQueryItem(name:"q",value:"kalem")] + (1..<count).map { URLQueryItem(name:"v\($0)",value:"x") }
+            var request = URLRequest(url:parts.url!)
+            request.setValue("fixture",forHTTPHeaderField:"X-Demo")
+            for index in 1...(name == "demeter" ? 21 : 22) { request.setValue("ok",forHTTPHeaderField:"X-Item-\(index)") }
+            if name == "demeter" {
+                request.httpMethod = "POST"
+                request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+                let prefix = #"{"city":"İzmir","padding":""#
+                let suffix = #"","last":"yazı"}"#
+                request.httpBody = Data((prefix + String(repeating:"a",count:size-prefix.utf8.count-suffix.utf8.count)+suffix).utf8)
+            }
+            URLSession.shared.dataTask(with:request) { data,response,_ in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let value = data.flatMap { try? JSONSerialization.jsonObject(with:$0) as? [String:Any] }?["last"] as? String
+                DispatchQueue.main.async { record(name + " " + (value ?? "invalid"),status:status) }
+            }.resume()
+        }
+    }
+
     static func fetchAsync() async {
         do {
             let (_, response) = try await URLSession.shared.data(from: url("async"))
@@ -68,7 +93,10 @@ final class EarlyScene: UIResponder, UIWindowSceneDelegate {
         let button = UIButton(type: .system)
         button.accessibilityIdentifier = "request-orders"
         button.setTitle("Request /orders", for: .normal)
-        button.addAction(UIAction { _ in Requests.fetch("orders") }, for: .touchUpInside)
+        button.addAction(UIAction { _ in
+            if Bundle.main.object(forInfoDictionaryKey:"FixtureBulk") as? Bool == true { Requests.bulk() }
+            else { Requests.fetch("orders") }
+        }, for: .touchUpInside)
         let post = UIButton(type: .system)
         post.accessibilityIdentifier = "post-orders"
         post.setTitle("POST /orders", for: .normal)

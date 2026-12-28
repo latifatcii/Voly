@@ -144,7 +144,7 @@ final class LineReader {
 public final class MCPSocketListener: @unchecked Sendable {
     public typealias Handler = @Sendable (Data) async -> Data?
 
-    private static let maxRequestSize = 8 << 20
+    private static let maxRequestSize = 16 << 20
 
     public let path: String
     private let handler: Handler

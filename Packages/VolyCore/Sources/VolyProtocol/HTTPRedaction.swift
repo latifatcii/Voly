@@ -3,6 +3,30 @@ import Foundation
 /// Sanitizes opt-in HTTP exchanges before the agent or host retains them.
 /// Input bodies must be complete. Partial, binary and unsupported bodies are omitted.
 public enum HTTPRedaction {
+    /// Bounds are bytes of UTF-8. Only opted-in detail sessions use the larger limits.
+    public static let maxBody = 5 * 1024 * 1024
+    public static let defaultBody = 1024 * 1024
+    public static let detailHeaders = 64 * 1024
+    public static let pageSize = 384 * 1024
+    // Bound object-graph amplification from adversarial deeply nested or dense arrays.
+    public static func withinJSONBudget(_ data: Data) -> Bool {
+        return data.withUnsafeBytes { raw in
+            var string = false, escape = false, nodes = 0, depth = 0
+            for byte in raw.bindMemory(to: UInt8.self) {
+                if string {
+                    if escape { escape = false }
+                    else if byte == 92 { escape = true }
+                    else if byte == 34 { string = false }
+                } else if byte == 34 { string = true }
+                else if byte == 91 || byte == 123 || byte == 44 {
+                    if byte != 44 { depth += 1 }
+                    nodes += 1
+                    if nodes > 200_000 || depth > 128 { return false }
+                } else if byte == 93 || byte == 125 { depth -= 1 }
+            }
+            return true
+        }
+    }
     public static func sensitive(_ key: String) -> Bool {
         let name = key.lowercased().filter { $0.isLetter || $0.isNumber }
         return ["auth", "cookie", "credential", "token", "secret", "private", "passw", "passwd", "passcode",
@@ -58,40 +82,101 @@ public enum HTTPRedaction {
         }.joined(separator: "&")
     }
 
-    private static func json(_ value: Any, depth: Int, redacted: inout Bool) -> Any {
-        if depth >= 24 { redacted = true; return "REDACTED" }
+    // Darwin's JSONSerialization writer can retain a full extra allocation
+    // per large non-ASCII string. Use the Swift writer for sanitized values,
+    // preserving the parser's numeric types, including unsigned IDs.
+    private enum SanitizedJSON: Encodable {
+        case object([String: SanitizedJSON]), array([SanitizedJSON])
+        case string(String), number(NSNumber), null
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            switch self {
+            case .object(let fields): try container.encode(fields)
+            case .array(let elements): try container.encode(elements)
+            case .string(let text): try container.encode(text)
+            case .null: try container.encodeNil()
+            case .number(let value):
+                if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                    try container.encode(value.boolValue)
+                } else if let decimal = value as? NSDecimalNumber {
+                    try container.encode(decimal.decimalValue)
+                } else {
+                    switch String(cString: value.objCType) {
+                    case "f", "d": try container.encode(value.doubleValue)
+                    case "Q", "L", "I", "S", "C": try container.encode(value.uint64Value)
+                    default: try container.encode(value.int64Value)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func json(_ value: Any, depth: Int, redacted: inout Bool) -> SanitizedJSON {
+        if depth >= 24 { redacted = true; return .string("REDACTED") }
         if let object = value as? [String: Any] {
-            var result: [String: Any] = [:]
+            var result: [String: SanitizedJSON] = [:]
             for (key, child) in object {
                 if sensitiveValue(key) { redacted = true; continue }
-                if sensitive(key) { redacted = true; result[key] = "REDACTED" }
+                if sensitive(key) { redacted = true; result[key] = .string("REDACTED") }
                 else { result[key] = json(child, depth: depth + 1, redacted: &redacted) }
             }
-            return result
+            return .object(result)
         }
         if let list = value as? [Any] {
-            return list.map { json($0, depth: depth + 1, redacted: &redacted) }
+            return .array(list.map { json($0, depth: depth + 1, redacted: &redacted) })
         }
-        if let text = value as? String, sensitiveValue(text) {
-            redacted = true
-            return "REDACTED"
+        if let text = value as? String {
+            if sensitiveValue(text) { redacted = true; return .string("REDACTED") }
+            return .string(text)
         }
-        return value
+        if let number = value as? NSNumber { return .number(number) }
+        return .null
     }
 
     /// Only process the body once complete. Truncating raw JSON before
     /// parsing would make the redaction boundary unreliable.
     private static func body(_ data: Data, mime: String, limit: Int, allowText: Bool,
-                             redacted: inout Bool, into result: inout [String: Any]) {
+                             deferLargeBody: Bool = false, redacted: inout Bool, into result: inout [String: Any]) {
+        result["original_bytes"] = data.count
+        result["body_limit_bytes"] = limit
         guard data.count <= limit else {
-            result["omitted"] = "Body exceeds \(limit / 1024) KiB."
+            result["omitted"] = "Body is \(data.count) bytes, exceeding the \(limit)-byte limit."
             return
+        }
+        if deferLargeBody, allowText, data.count > 64 * 1024 {
+            guard mime.isEmpty || (result["mime"] as? String == mime &&
+                  (mime == "application/json" || mime.hasSuffix("+json") || mime == "text/plain" ||
+                   mime == "application/x-www-form-urlencoded")) else {
+                result["omitted"] = "Unsupported content type."
+                return
+            }
+            // This marker is consumed within the agent. No body value is
+            // attached to the exportable metadata before redaction.
+            result["pending_redaction"] = true
+            return
+        }
+        // Count raw delimiters before splitting: even empty fields would
+        // otherwise allocate millions of substrings for a small body.
+        if mime == "application/x-www-form-urlencoded" {
+            var fields = 1
+            for byte in data where byte == 38 {
+                fields += 1
+                if fields > 8192 {
+                    result["omitted"] = "Form exceeds 8192 fields (\(data.count) bytes)."
+                    return
+                }
+            }
         }
         guard let text = String(data: data, encoding: .utf8),
               !text.unicodeScalars.contains(where: {
                   $0.value < 32 && ![9, 10, 13].contains($0.value) || (127...159).contains($0.value)
               }) else {
             result["omitted"] = "Binary or non-UTF-8 body."
+            return
+        }
+        guard withinJSONBudget(data) else {
+            result["omitted"] = "Too complex to redact safely (\(data.count) bytes, 200,000 nodes or 128 levels)."
             return
         }
         let cleaned: String
@@ -103,8 +188,10 @@ public enum HTTPRedaction {
             let object = json(parsed, depth: 0, redacted: &changed)
             // JSONSerialization collapses duplicate object keys. Avoid
             // returning raw text that could still contain a shadowed secret.
-            if changed || sensitiveValue(text) {
-                guard let encoded = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .fragmentsAllowed, .withoutEscapingSlashes]) else {
+            if changed || text.contains("\\") || sensitiveValue(text) {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+                guard let encoded = try? encoder.encode(object) else {
                     result["omitted"] = "Cannot redact this JSON safely."
                     return
                 }
@@ -112,6 +199,11 @@ public enum HTTPRedaction {
                 cleaned = String(decoding: encoded, as: UTF8.self)
             } else { cleaned = text }
         } else if allowText && mime == "text/plain" {
+            let first = text.first { !$0.isWhitespace }
+            guard first != "{", first != "[" else {
+                result["omitted"] = "Malformed JSON cannot be redacted safely."
+                return
+            }
             if sensitiveValue(text) { redacted = true; cleaned = "REDACTED" }
             else { cleaned = text }
         } else {
@@ -119,15 +211,16 @@ public enum HTTPRedaction {
             return
         }
         guard cleaned.utf8.count <= limit else {
-            result["omitted"] = "Redacted body exceeds \(limit / 1024) KiB."
+            result["omitted"] = "Redacted body is \(cleaned.utf8.count) bytes, exceeding the \(limit)-byte limit."
             return
         }
+        result["body_bytes"] = cleaned.utf8.count
         result["body"] = cleaned
     }
 
-    private static func headers(_ fields: [AnyHashable: Any], request: Bool, redacted: inout Bool) -> [String: String]? {
+    private static func headers(_ fields: [AnyHashable: Any], request: Bool, limit: Int, redacted: inout Bool) -> [String: String]? {
         var headers: [String: String] = [:]
-        var budget = 16 * 1024
+        var budget = limit
         for (key, raw) in fields {
             guard let name = key as? String, let value = raw as? String else { redacted = true; continue }
             if sensitive(name) { redacted = true; continue }
@@ -143,7 +236,15 @@ public enum HTTPRedaction {
         return headers
     }
 
-    public static func sanitized(_ request: URLRequest, upload: Bool = false, includeResponse: Bool = false) -> [String: Any] {
+    public static func redactedBody(_ data: Data, mime: String, limit: Int) -> [String: Any] {
+        var result: [String: Any] = [:]
+        var redacted = false
+        body(data, mime: mime, limit: limit, allowText: true, redacted: &redacted, into: &result)
+        if redacted { result["redacted"] = true }
+        return result
+    }
+
+    public static func sanitized(_ request: URLRequest, upload: Bool = false, includeResponse: Bool = false, bodyLimit: Int = 16 * 1024, headerLimit: Int = 16 * 1024, deferLargeBody: Bool = false) -> [String: Any] {
         guard let url = request.url, url.absoluteString.utf8.count <= 8192,
               var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
             return ["omitted": "Unsupported URL or URL over 8 KiB.", "headers": [String: String](), "redacted": true]
@@ -169,16 +270,18 @@ public enum HTTPRedaction {
         guard let address = parts.string else { return ["omitted": "Unsupported URL.", "redacted": true] }
         let mime = request.value(forHTTPHeaderField: "Content-Type")?.lowercased()
             .split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
-        let headerFields = headers(request.allHTTPHeaderFields ?? [:], request: true, redacted: &redacted)
+        let headerFields = headers(request.allHTTPHeaderFields ?? [:], request: true, limit: headerLimit, redacted: &redacted)
         var result: [String: Any] = ["method": request.httpMethod ?? "GET", "url": address,
                                      "headers": headerFields ?? [:]]
         if !mime.isEmpty && !sensitiveValue(mime) && mime.utf8.count <= 128 { result["mime"] = mime }
+        if let body = request.httpBody, !upload { result["original_bytes"] = body.count }
         if headerFields == nil {
-            result["omitted"] = "Headers over 16 KiB."
+            result["omitted"] = "Headers exceed \(headerLimit) bytes."
         } else if upload {
             result["omitted"] = "Upload bodies are unavailable."
         } else if let data = request.httpBody, !data.isEmpty {
-            body(data, mime: mime, limit: 16 * 1024, allowText: includeResponse, redacted: &redacted, into: &result)
+            body(data, mime: mime, limit: bodyLimit, allowText: includeResponse, deferLargeBody: deferLargeBody,
+                 redacted: &redacted, into: &result)
         } else if request.httpBodyStream != nil || (Int(request.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 0) > 0 {
             result["omitted"] = "The body is streamed or unavailable. Voly will not read the stream."
         }
@@ -186,7 +289,7 @@ public enum HTTPRedaction {
         return result
     }
 
-    public static func response(_ http: HTTPURLResponse?, host: String, data: Data?, status: Int, failed: Bool) -> [String: Any] {
+    public static func response(_ http: HTTPURLResponse?, host: String, data: Data?, status: Int, failed: Bool, bodyLimit: Int = 256 * 1024, headerLimit: Int = 16 * 1024, deferLargeBody: Bool = false) -> [String: Any] {
         var result: [String: Any] = ["status": status, "headers": [String: String](), "redacted": false]
         guard let http else {
             result["omitted"] = "No HTTP response."
@@ -199,16 +302,17 @@ public enum HTTPRedaction {
         var redacted = false
         let mime = http.mimeType?.lowercased() ?? ""
         if !mime.isEmpty && !sensitiveValue(mime) && mime.utf8.count <= 128 { result["mime"] = mime }
-        if let fields = headers(http.allHeaderFields, request: false, redacted: &redacted) {
+        if let fields = headers(http.allHeaderFields, request: false, limit: headerLimit, redacted: &redacted) {
             result["headers"] = fields
         } else {
-            result["headers_omitted"] = "Headers over 16 KiB."
+            result["headers_omitted"] = "Headers exceed \(headerLimit) bytes."
         }
         if failed {
             result["omitted"] = "Transfer failed before a complete body arrived."
         } else if let data {
             if !data.isEmpty {
-                body(data, mime: mime, limit: 256 * 1024, allowText: true, redacted: &redacted, into: &result)
+                body(data, mime: mime, limit: bodyLimit, allowText: true, deferLargeBody: deferLargeBody,
+                     redacted: &redacted, into: &result)
             }
         } else if ![204, 205, 304].contains(status) {
             result["omitted"] = "Body unavailable for this URLSession transport."

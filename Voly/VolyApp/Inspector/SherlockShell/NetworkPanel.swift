@@ -35,6 +35,7 @@ struct NetworkPanel: View {
     @Binding var page: NetworkPage
     @State private var data: JSONValue = [:]
     @State private var history = NetworkTraceWindow()
+    @State private var panelRows: [JSONValue] = []
     @State private var refreshing = false
     @State private var selection: Int64?
     @State private var filter = NetworkFilter()
@@ -52,9 +53,29 @@ struct NetworkPanel: View {
     @State private var host = ""
     @State private var details = true
     @State private var duration = 60
+    @State private var capacity = 64
+    @State private var perHost = 64
+    @State private var limitKiB = 1024
+    @State private var memoryMiB = 16
+    @State private var pinIDs = Set<Int64>()
+    @State private var evictedIDs = Set<Int64>()
+    @State private var expiredIDs = Set<Int64>()
+    private struct DraftValidation: Equatable {
+        var generation: Int
+        var limit: Int
+        var body: String
+    }
+    @State private var draftGeneration = 0
+    @State private var bodyIssue: String?
+    @State private var validated: String?
+    @State private var missingBody: String?
+    @State private var fileWork: Task<Void, Never>?
+    @State private var workingFile = false
     @State private var deadline: ContinuousClock.Instant?
     @State private var detailIDs = Set<Int64>()
+    @State private var pendingIDs = Set<Int64>()
     @State private var derivedRuleID: Int64?
+    @State private var sourceRoute: MockRoute?
     @State private var expanded = false
     @State private var revision = 0
     @State private var rule = MockForm()
@@ -63,7 +84,7 @@ struct NetworkPanel: View {
     @State private var checks: JSONValue?
     private var paused: Bool { data["paused"]?.boolValue == true }
     private var events: [JSONValue] {
-        if filter.isEmpty { return history.events }
+        if filter.isEmpty { return panelRows }
         return find.applied == filter ? find.filteredRows : []
     }
 
@@ -82,16 +103,25 @@ struct NetworkPanel: View {
         .init(peer: session.state.activePeerID, cursor: history.cursor, marks: data["marks"],
               detailIDs: detailIDs, host: capturingDetails ? captureHost : nil,
               criteria: filter, search: find.requested, allRows: find.allRows,
-              windowCount: history.events.count, shapeEnabled: data["inspect_json"] == true)
+              windowCount: panelRows.count, shapeEnabled: data["inspect_json"] == true, captureID: captureID)
     }
 
     private var selected: JSONValue? {
         guard let selection else { return nil }
-        let source = find.requested != nil && find.allRows ? history.events : events
+        let source = find.requested != nil && find.allRows ? panelRows : events
         return source.first { $0["id"]?.intValue == selection }
     }
+    private var captureID: String? { deadline == nil ? nil : data["capture_id"]?.stringValue }
     private var captureHost: String? { deadline == nil ? nil : data["curl_host"]?.stringValue }
     private var capturingDetails: Bool { captureHost != nil && data["details_enabled"] == true }
+    private var modern: Bool { data["large_bodies"] == true }
+    private var mockLimit: Int { modern ? 5 * 1024 * 1024 : 32 * 1024 }
+    private var fieldLimit: Int { modern ? 64 : 20 }
+    private var captureHosts: [String] {
+        guard let captureHost else { return [] }
+        return data["curl_hosts"]?.arrayValue?.compactMap(\.stringValue) ?? [captureHost]
+    }
+
     private var mocks: [JSONValue] {
         if let rules = data["mocks"]?.arrayValue { return rules }
         if let mock = data["mock"], mock.objectValue != nil { return [mock] }
@@ -108,7 +138,7 @@ struct NetworkPanel: View {
                 Button("Capture…") { openCapture() }
                     .disabled(paused)
                     .popover(isPresented: $captureSheet, arrowEdge: .bottom) { captureOptions }
-                    .help("Capture new requests to one host")
+                    .help("Choose exact hosts and capture limits")
                 Button("Capture launch") { confirm = true }.help("Restart this app and inspect its first requests")
                 Button { run("trace_pause", ["paused": .bool(!paused)]) } label: {
                     Image(systemName: paused ? "play.fill" : "pause.fill")
@@ -121,16 +151,34 @@ struct NetworkPanel: View {
             if let host = captureHost {
                 HStack {
                     Image(systemName: "timer").foregroundStyle(VolyTheme.warning)
-                    Text("\(capturingDetails ? "Details" : "cURL") · \(host)").lineLimit(1).truncationMode(.middle)
+                    Text("\(capturingDetails ? "Details" : "cURL") · \(captureHosts.count > 1 ? "\(captureHosts.count) hosts" : host)")
+                        .lineLimit(1).truncationMode(.middle).help(captureHosts.joined(separator: "\n"))
                     Text("\(data["curl_seconds"]?.intValue ?? 0)s").monospacedDigit().fixedSize()
                     Spacer()
                     if !mocks.isEmpty && page != .simulate && !throttled { mockCount }
                     Button("Stop & erase") { run(capturingDetails ? "network_capture" : "curl_capture", ["enabled": false]) }.disabled(running)
                 }.font(VolyTheme.small)
+                if modern && capturingDetails {
+                    HStack(spacing: 10) {
+                        Text("\(detailIDs.count)/\(data["capacity"]?.intValue ?? 64) captured")
+                            .help("Up to \(data["per_host_capacity"]?.intValue ?? 64) requests per host")
+                        Label("\(pinIDs.count)", systemImage: "pin").help("Protected from capacity eviction until the capture ends")
+                        Spacer()
+                        let limit = data["body_limit_kib"]?.intValue ?? 1024
+                        Text(limit % 1024 == 0 ? "\(limit / 1024) MiB/body" : "\(limit) KiB/body")
+                        Text(String(format: "%.1f / %lld MiB", (data["retained_bytes"]?.doubleValue ?? 0) / 1048576,
+                                    data["memory_mib"]?.intValue ?? 16))
+                    }.font(VolyTheme.small).foregroundStyle(VolyTheme.dim)
+                    if let rejected = data["capture_rejected"]?.intValue, rejected > 0 {
+                        notice("\(rejected) skipped · Check pins and capture limits.", VolyTheme.warning)
+                    }
+                }
             }
             if !warning.isEmpty { notice(warning, VolyTheme.warning) }
             if history.missed > 0 || history.evicted > 0 {
-                notice("\(history.missed) expired before retrieval · \(history.evicted) older events removed from this panel.", VolyTheme.warning)
+                let extra = panelRows.count - history.events.count
+                notice("\(history.missed) \(history.missed == 1 ? "summary" : "summaries") missed · \(history.evicted) removed" +
+                       (extra > 0 ? " · \(extra) recovered from capture" : ""), VolyTheme.warning)
             }
             if !message.isEmpty {
                 HStack(alignment: .top) {
@@ -163,7 +211,7 @@ struct NetworkPanel: View {
             if NetworkPreview.current != nil { expanded = true }
             #endif
         }
-        .onDisappear { eraseDetails(); find.erase() }
+        .onDisappear { eraseDetails(); find.erase(); fileWork?.cancel(); workingFile = false }
         .onChange(of: find.requested) {
             find.resetSearch()
             if find.open { selection = nil }
@@ -175,7 +223,7 @@ struct NetworkPanel: View {
         .onChange(of: page) { if page != .requests { closeFind() } }
         .task(id: evaluation) {
             let input = evaluation
-            await find.evaluate(input, rows: history.events, session: session)
+            await find.evaluate(input, rows: panelRows, session: session)
             guard !Task.isCancelled, evaluation == input else { return }
             if selection != nil && selected == nil { selection = nil }
             if let direction = find.pendingMove {
@@ -185,6 +233,20 @@ struct NetworkPanel: View {
             #if DEBUG
             if NetworkPreview.current == .found, let hit = find.results.last { jump(hit) }
             #endif
+        }
+        .task(id: DraftValidation(generation: draftGeneration, limit: mockLimit, body: rule.body)) {
+            let text = rule.body
+            validated = nil
+            bodyIssue = nil
+            guard !text.isEmpty, text.utf8.count <= mockLimit else { return }
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled else { return }
+            let result = await Task.detached(priority: .userInitiated) {
+                NetworkJSONCheck.problem(Data(text.utf8))
+            }.value
+            guard !Task.isCancelled, text == rule.body else { return }
+            bodyIssue = result
+            validated = text
         }
         .task(id: deadline) {
             guard let end = deadline else { return }
@@ -219,7 +281,7 @@ struct NetworkPanel: View {
                              "active": true, "status": 200, "hits": 2]
                         ]]
                 updateCapture(data)
-                history.consume(data)
+                consume(data)
                 if let variant = NetworkPreview.current, [.filters, .find, .found, .saved].contains(variant) {
                     try? library.replace([
                         .init(name: "Checkout", filter: .init(query: "orders", methods:["POST"])),
@@ -265,61 +327,149 @@ struct NetworkPanel: View {
     }
 
     private func openCapture() {
-        host = selected?["host"]?.stringValue ?? captureHost ?? ""
+        let candidate = selected?["host"]?.stringValue ?? ""
+        var hosts = captureHosts
+        if capturingDetails, modern {
+            capacity = Int(data["capacity"]?.intValue ?? 64)
+            perHost = Int(data["per_host_capacity"]?.intValue ?? Int64(capacity))
+            limitKiB = Int(data["body_limit_kib"]?.intValue ?? 1024)
+            memoryMiB = Int(data["memory_mib"]?.intValue ?? 16)
+        }
+        if !candidate.isEmpty && !hosts.contains(candidate) {
+            if !modern { hosts = [] }
+            hosts.append(candidate)
+        }
+        host = hosts.joined(separator: ", ")
         details = true
+        if !modern { duration = min(duration, 300) }
         captureSheet = true
     }
 
+    private var requestedHosts: [String] {
+        var seen = Set<String>()
+        return host.lowercased().components(separatedBy: CharacterSet(charactersIn: ",\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    private func captureLimit(_ title: String, _ field: Binding<Int>, _ range: ClosedRange<Int>, unit: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            TextField(title, value: field, format: .number.grouping(.never))
+                .volyField().frame(width: 58)
+                .foregroundStyle(range.contains(field.wrappedValue) ? VolyTheme.text : VolyTheme.warning)
+            Stepper(unit, value: field, in: range).frame(width: 82, alignment: .trailing)
+        }
+    }
+
     private var captureOptions: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let multi = modern && details
+        let hosts = requestedHosts
+        let valid = (1...(multi ? 8 : 1)).contains(hosts.count) && hosts.allSatisfy(MockForm.validHost)
+        let validOptions = !multi || ((1...200).contains(capacity) && (1...5120).contains(limitKiB) &&
+            (4...32).contains(memoryMiB) && (hosts.count < 2 || (perHost > 0 && perHost <= capacity)))
+        return VStack(alignment: .leading, spacing: 9) {
             Text("Capture new requests").font(VolyTheme.title)
-            TextField("Exact host, e.g. api.example.com", text: $host).volyField()
+            TextField(multi ? "api.example.com, images.example.com" : "Exact host, e.g. api.example.com",
+                      text: $host, axis: .vertical).lineLimit(1...5).volyField()
+            Text(multi ? "Up to eight exact hosts, separated by commas. No wildcards." : "One exact host, without scheme or path.")
+                .foregroundStyle(valid || host.isEmpty ? VolyTheme.dim : VolyTheme.warning)
             Picker("Include", selection: $details) {
                 Text("Request & response").tag(true)
                 Text("cURL only").tag(false)
             }.labelsHidden().pickerStyle(.segmented)
-            Picker("Duration", selection: $duration) {
-                ForEach([15, 60, 120, 300], id: \.self) { value in Text("\(value)s") }
-            }.pickerStyle(.segmented)
-            Text(details
-                 ? "Repeat the action to inspect URLs, headers and supported request and response bodies."
-                 : "Repeat the action to export new requests with URLs, headers and supported bodies as cURL.")
-            Text("Known secrets are filtered. Personal data may remain. Starting a capture erases the previous in-memory buffer. Copies and saved files can outlive it.")
+            HStack {
+                Text("Duration")
+                Spacer()
+                TextField("Seconds", value: $duration, format: .number.grouping(.never))
+                    .volyField().frame(width: 58)
+                Stepper("seconds", value: $duration, in: 1...(multi ? 1800 : 300), step: 15)
+            }
+            if multi {
+                Divider()
+                captureLimit("Each body", $limitKiB, 1...5120, unit: "KiB")
+                captureLimit("History", $capacity, 1...200, unit: "requests")
+                    .onChange(of: capacity) { old, next in
+                        guard (1...200).contains(next) else { return }
+                        if perHost == old || perHost > next { perHost = next }
+                    }
+                if hosts.count > 1 {
+                    captureLimit("Per host", $perHost, 1...min(200, max(1, capacity)), unit: "requests")
+                }
+                captureLimit("Memory budget", $memoryMiB, 4...32, unit: "MiB")
+                Text("1–5120 KiB (5 MiB) per body · 1–200 requests · 4–32 MiB total. Per host must fit in history.")
+                    .foregroundStyle(validOptions ? VolyTheme.dim : VolyTheme.warning)
+                if validOptions && memoryMiB * 1024 <= limitKiB * 2 {
+                    notice("Large exchanges may exceed the budget. Increase memory to keep both bodies.", VolyTheme.warning)
+                }
+            }
+            let validTime = (1...(multi ? 1800 : 300)).contains(duration)
+            if !validTime { notice("Choose 1–\(multi ? 1800 : 300) seconds.", VolyTheme.warning) }
+            Text("Repeat the action to capture new traffic. Starting a capture erases existing details and pins. Known secrets are filtered. Personal data may remain.")
                 .foregroundStyle(VolyTheme.warning)
             HStack {
                 Spacer()
                 Button("Cancel") { captureSheet = false }
                 Button("Start capture") {
+                    var fields: [String: JSONValue] = ["enabled": true, "ttl_seconds": .int(Int64(duration))]
+                    if multi {
+                        fields["hosts"] = .array(hosts.map(JSONValue.string))
+                        fields["capacity"] = .int(Int64(capacity))
+                        fields["per_host_capacity"] = .int(Int64(hosts.count == 1 ? capacity : min(capacity, perHost)))
+                        fields["body_limit_kib"] = .int(Int64(limitKiB))
+                        fields["memory_mib"] = .int(Int64(memoryMiB))
+                    } else { fields["host"] = .string(hosts.first ?? "") }
                     captureSheet = false
-                    run(details ? "network_capture" : "curl_capture",
-                        ["enabled": true, "host": .string(host.lowercased()), "ttl_seconds": .int(Int64(duration))])
-                }.disabled(!MockForm.validHost(host) || running || paused)
+                    run(details ? "network_capture" : "curl_capture", fields)
+                }.disabled(!valid || !validOptions || !validTime || running || paused)
             }
-        }.font(VolyTheme.small).fixedSize(horizontal: false, vertical: true).padding(12).frame(width: 320)
+        }.font(VolyTheme.small).fixedSize(horizontal: false, vertical: true).padding(12).frame(width: 344)
+    }
+
+    private func consume(_ page: JSONValue) {
+        history.consume(page)
+        panelRows = history.panelEvents(page, retained: detailIDs)
     }
 
     private func eraseDetails() {
+        if panelRows.count != history.events.count {
+            panelRows = history.events
+            find.erase()
+        }
         if !detailIDs.isEmpty { find.trim([]) }
         detailIDs.removeAll()
+        pendingIDs.removeAll()
+        pinIDs.removeAll()
         deadline = nil
-        if derivedRuleID != nil { rule = MockForm(); derivedRuleID = nil }
+        if derivedRuleID != nil {
+            resetRule()
+            message = "Captured draft cleared. The capture has ended."
+        }
     }
 
     private func updateCapture(_ snapshot: JSONValue) {
+        evictedIDs = Set(snapshot["evicted_ids"]?.arrayValue?.compactMap(\.intValue) ?? [])
+        expiredIDs = Set(snapshot["expired_ids"]?.arrayValue?.compactMap(\.intValue) ?? [])
         guard snapshot["paused"] != true, let name = snapshot["curl_host"]?.stringValue,
               let seconds = snapshot["curl_seconds"]?.intValue, seconds > 0 else {
             eraseDetails()
             return
         }
-        if name != captureHost { eraseDetails() }
-        let expiry = ContinuousClock.now.advanced(by: .seconds(min(seconds, 300)))
+        // An MCP client can restart the same allowlist between two polls.
+        // A fresh capture has its own deadline, drafts and retained IDs.
+        if name != captureHost || captureID != snapshot["capture_id"]?.stringValue { eraseDetails() }
+        pendingIDs = snapshot["details_enabled"] == true
+            ? Set(snapshot["pending_ids"]?.arrayValue?.compactMap(\.intValue) ?? []) : []
+        pinIDs = Set(snapshot["pinned_ids"]?.arrayValue?.compactMap(\.intValue) ?? [])
+        let expiry = ContinuousClock.now.advanced(by: .seconds(min(seconds, 1800)))
         deadline = min(deadline ?? expiry, expiry)
         detailIDs = snapshot["details_enabled"] == true
             ? Set(snapshot["details_ids"]?.arrayValue?.compactMap(\.intValue) ?? []) : []
         find.trim(detailIDs)
         if let id = derivedRuleID, !detailIDs.contains(id) {
-            rule = MockForm()
-            derivedRuleID = nil
+            resetRule()
+            message = "The capture no longer contains this response. The draft was cleared."
         }
     }
 
@@ -343,7 +493,7 @@ struct NetworkPanel: View {
 
     private var searchField: some View {
         VStack(spacing: 7) {
-            NetworkFilterBar(filter: $filter, presets: presets, count: events.count, total: history.events.count,
+            NetworkFilterBar(filter: $filter, presets: presets, count: events.count, total: panelRows.count,
                              compact: find.open || (expanded && selected != nil && page == .requests),
                              problem: find.issue, captureActive: capturingDetails, reviewSearch: { options in
                                  toggleFind()
@@ -357,12 +507,12 @@ struct NetworkPanel: View {
                     .help("Find in requests and responses ⇧⌘F")
                     .accessibilityLabel("Find in requests and responses")
                     .background(NetworkShiftShortcut(key: "f", action: toggleFind))
-                NetworkSessionTools(session: session, events: history.events,
+                NetworkSessionTools(session: session, events: panelRows,
                                     selection: Binding(get: { selected?["id"]?.intValue }, set: { selection = $0 }),
                                     filter: $filter,
                                     visible: events, openSearch: toggleFind, inspectJSON: schemaSwitch,
                                     captureHost: capturingDetails ? captureHost : nil, detailIDs: detailIDs)
-                    .id(session.state.activePeerID)
+                    .id(captureID)
             }
             if find.open {
                 NetworkFindBar(state: find, filtered: !filter.isEmpty, captured: detailIDs.count,
@@ -410,7 +560,7 @@ struct NetworkPanel: View {
         jump(find.results[(current + direction + count) % count])
     }
 
-    private func jump(_ hit: NetworkHit) {
+    private func jump(_ hit: NetworkFindResult) {
         find.current = hit
         find.jumpRevision += 1
         selection = hit.eventID
@@ -426,7 +576,7 @@ struct NetworkPanel: View {
             #endif
             if !expanded || selected == nil {
                 if find.requested != nil {
-                    NetworkFindResults(hits: find.results, rows: history.events, current: find.current,
+                    NetworkFindResults(hits: find.results, rows: panelRows, current: find.current,
                                        busy: find.busy, select: jump)
                 } else { rows }
             }
@@ -434,11 +584,15 @@ struct NetworkPanel: View {
                 let captured = detailIDs.contains(id)
                 NetworkExchangeView(session: session, event: event, id: id, captured: captured,
                     canExport: captureHost != nil && data["curl_ids"]?.arrayValue?.contains(.int(id)) == true,
-                    collecting: capturingDetails && captureHost == event["host"]?.stringValue,
+                    collecting: capturingDetails && captureHosts.contains(event["host"]?.stringValue ?? ""),
                     paused: paused, running: running, contract: contract, expanded: $expanded,
                     perform: run, startCapture: openCapture,
                     mock: { prepareMock(event, exchange: $0) }, dismiss: { selection = nil },
-                    jump: find.current, jumpRevision: find.jumpRevision,
+                    jump: find.current?.hit, jumpRevision: find.jumpRevision,
+                    metadata: find.current?.metadata ?? [],
+                    largeBodies: modern, pinned: pinIDs.contains(id), filtering: pendingIDs.contains(id),
+                    unavailable: evictedIDs.contains(id) ? "Details evicted to make room for new traffic."
+                        : expiredIDs.contains(id) ? "Captured details expired. Start a new capture to see this call again." : nil,
                     filterBy: { rule in
                         closeFind()
                         selection = nil
@@ -448,7 +602,7 @@ struct NetworkPanel: View {
                         find.options = NetworkSearch(text: value)
                         selection = nil
                     })
-                    .id("\(id)-\(captureHost ?? "")-\(captured)")
+                    .id("\(id)-\(captureID ?? captureHost ?? "")-\(captured)")
                     .frame(minHeight: 180, idealHeight: expanded ? 450 : 260, maxHeight: expanded ? .infinity : 280)
                     .volyCard()
             }
@@ -512,6 +666,11 @@ struct NetworkPanel: View {
         }
         if let id = row["id"]?.intValue {
             Divider()
+            if modern, detailIDs.contains(id) {
+                Button(pinIDs.contains(id) ? "Unpin captured details" : "Pin captured details") {
+                    run("network_pin", ["id": .int(id), "pinned": .bool(!pinIDs.contains(id))])
+                }
+            }
             let marked = row["marked"] == true
             Button(marked ? "Remove bookmark" : "Bookmark") {
                 run("trace_mark", ["id":.int(id),"marked":.bool(!marked)])
@@ -552,7 +711,12 @@ struct NetworkPanel: View {
                         Image(systemName: "star.fill").foregroundStyle(tint(event))
                     }
                     if let id = event["id"]?.intValue, detailIDs.contains(id) {
-                        Image(systemName: "doc.text").foregroundStyle(VolyTheme.selection)
+                        Image(systemName: pinIDs.contains(id) ? "pin.fill" : "doc.text").foregroundStyle(VolyTheme.selection)
+                    } else if let id = event["id"]?.intValue, pendingIDs.contains(id) {
+                        Image(systemName: "hourglass").help("Filtering sensitive values…")
+                    } else if let id = event["id"]?.intValue, expiredIDs.contains(id) || evictedIDs.contains(id) {
+                        Image(systemName: expiredIDs.contains(id) ? "clock" : "doc.badge.ellipsis")
+                            .help(expiredIDs.contains(id) ? "Details expired" : "Details evicted")
                     }
                     Text(event["host"]?.stringValue ?? "")
                 }.font(VolyTheme.small).foregroundStyle(VolyTheme.dim)
@@ -642,7 +806,8 @@ struct NetworkPanel: View {
     private func ruleDetails(_ mock: JSONValue) -> String {
         let hits = mock["hits"]?.intValue ?? 0
         var items = ["\(hits) \(hits == 1 ? "hit" : "hits")"]
-        if mock["active"] == false { items.append("Used") }
+        if mock["enabled"] == false { items.append("Disabled") }
+        else if mock["active"] == false { items.append("Used") }
         else if mock["once"] == true { items.append("Once") }
         if let ms = mock["delay_ms"]?.intValue, ms > 0 { items.append("\(ms) ms") }
         if mock["has_operation"] == true { items.append("GraphQL") }
@@ -677,6 +842,12 @@ struct NetworkPanel: View {
                         VolyChip(text: "\(code)", color: code >= 400 ? VolyTheme.warning : VolyTheme.ok)
                     }
                     if let id = mock["rule_id"], data["mocks"] != nil {
+                        if let enabled = mock["enabled"]?.boolValue {
+                            Button { run("mock_set", ["rule_id": id, "enabled": .bool(!enabled)]) } label: {
+                                Image(systemName: enabled ? "pause.fill" : "play.fill")
+                            }.help(enabled ? "Disable this rule" : "Enable this rule")
+                            .disabled(enabled && mock["active"] == false)
+                        }
                         Button { run("mock_clear", ["rule_id": id]) } label: {
                             Image(systemName: "xmark")
                         }.help("Remove only this rule")
@@ -686,15 +857,42 @@ struct NetworkPanel: View {
         }.volyCard()
     }
 
+    private func resetRule() {
+        // Two different rules can have identical JSON. Reset the editor and
+        // validation job even when the new body is byte-for-byte unchanged.
+        draftGeneration &+= 1
+        rule = MockForm()
+        derivedRuleID = nil
+        sourceRoute = nil
+        validated = nil
+        bodyIssue = nil
+        missingBody = nil
+        showOperation = false
+        checks = nil
+        message = ""
+    }
+
     private func prepareMock(_ event: JSONValue, exchange: JSONValue?) {
+        resetRule()
         var draft = MockForm()
         draft.fill(event)
         message = ""
         if let exchange, let id = event["id"]?.intValue, detailIDs.contains(id) {
             derivedRuleID = id
-            message = draft.load(exchange)
-        } else {
-            derivedRuleID = nil
+            message = draft.load(exchange, fieldLimit: fieldLimit)
+            if modern { sourceRoute = draft.route }
+            let response = exchange["response"]
+            if response?["body"]?.stringValue == nil {
+                let size = (response?["original_bytes"] ?? event["bytes"])?.intValue
+                let measured = size.flatMap { $0 >= 0 ? "\($0) B · " : nil } ?? ""
+                let why = response?["omitted"]?.stringValue ?? response?["error"]?.stringValue
+                    ?? (response?["pending"] == true ? "Response pending." : "No captured body.")
+                let limit = response?["body_limit_bytes"]?.intValue.map { "Limit \($0) B · " } ?? ""
+                missingBody = measured + limit + why + " Enter JSON or explicitly choose an empty response."
+            }
+        } else if exchange != nil {
+            message = "The capture ended before the response could be copied."
+            return
         }
         rule = draft
         showOperation = draft.operation_name != nil
@@ -742,8 +940,29 @@ struct NetworkPanel: View {
         Binding(get: { rule.response_headers ?? NetworkFieldList() }, set: { rule.response_headers = $0 })
     }
 
+    // Only live Apply and Verify carry the source event. Persisted scenarios
+    // must remain usable independently of the capture and peer that made them.
+    private var liveRule: [String: JSONValue] {
+        var arguments = rule.arguments
+        if modern, sourceRoute == rule.route, let derivedRuleID { arguments["from_id"] = .int(derivedRuleID) }
+        return arguments
+    }
+
     private var matcherIssue: String? {
-        if let issue = rule.issue { return issue }
+        if let sourceRoute, sourceRoute != rule.route {
+            return "A captured response can only be applied to the original method, host and path. Choose New to clear captured data and use another route."
+        }
+        if let issue = rule.issue(fieldLimit: fieldLimit) { return issue }
+        if !rule.timeout {
+            if rule.body.isEmpty, let missingBody { return missingBody }
+            if rule.body.utf8.count > mockLimit {
+                return "Response is \(rule.body.utf8.count) B. This agent accepts at most \(mockLimit) B."
+            }
+            if !rule.body.isEmpty {
+                guard validated == rule.body else { return "Checking JSON…" }
+                if let bodyIssue { return bodyIssue }
+            }
+        }
         if data["advanced_matchers"] != true,
            rule.request_headers?.rows.isEmpty == false || rule.operation_name?.isEmpty == false {
             return "Relaunch with the latest agent for request header and GraphQL matching."
@@ -756,13 +975,14 @@ struct NetworkPanel: View {
     }
 
     private var responseRule: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let issue = matcherIssue
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Response rule").font(VolyTheme.title)
                 Spacer()
-                Button("New") { showOperation = false; rule = MockForm(); checks = nil; derivedRuleID = nil; message = "" }
+                Button("New", action: resetRule).help("Start an independent rule and clear the current draft.")
                 Button("Open…") { file(save: false) }
-                Button("Save…") { file(save: true) }.disabled(!rule.ready)
+                Button("Save…") { file(save: true) }.disabled(issue != nil).opacity(issue == nil ? 1 : 0.45)
             }
             if derivedRuleID != nil {
                 notice("Review captured values before saving or applying. This draft expires with the capture. Saved files and applied rules remain separate.", VolyTheme.warning)
@@ -774,8 +994,8 @@ struct NetworkPanel: View {
                 TextField("api.example.com", text: $rule.host).volyField()
             }
             TextField("/orders", text: $rule.path).volyField()
-            NetworkFieldsEditor(title: "Match query parameters", fields: queryFields, header: false)
-            NetworkFieldsEditor(title: "Match request headers", fields: requestFields, header: true)
+            NetworkFieldsEditor(title: "Match query parameters", fields: queryFields, header: false, limit: fieldLimit)
+            NetworkFieldsEditor(title: "Match request headers", fields: requestFields, header: true, limit: fieldLimit)
                 .help("Header names ignore case. Values must match exactly. Leave out secrets and transport headers.")
             operationMatcher
             Divider()
@@ -786,15 +1006,23 @@ struct NetworkPanel: View {
                 Toggle("Timeout", isOn: $rule.timeout)
             }
             if !rule.timeout {
-                NetworkFieldsEditor(title: "Response headers", fields: responseFields, header: true)
+                NetworkFieldsEditor(title: "Response headers", fields: responseFields, header: true, limit: fieldLimit)
                 HStack {
-                    Text("JSON · \(rule.body.utf8.count) B / 32 KiB").font(VolyTheme.small).foregroundStyle(VolyTheme.dim)
+                    Text("JSON · \(rule.body.utf8.count) B / \(modern ? "5 MiB" : "32 KiB")").font(VolyTheme.small).foregroundStyle(VolyTheme.dim)
                     Spacer()
                     Button("Open JSON body…") { openBody() }.help("Return a local JSON file as this response")
                 }
-                NetworkBodyEditor(text: $rule.body).frame(height: 86).volyField()
+                if missingBody != nil && rule.body.isEmpty {
+                    Button("Use empty response") { missingBody = nil }
+                }
+                NetworkBodyEditor(text: $rule.body).id(draftGeneration)
+                    .frame(height: rule.body.utf8.count > 16_384 ? 210 : 112).volyField()
             }
-            Stepper("Delay  \(rule.delay) ms", value: $rule.delay, in: 0...10000, step: 250)
+            HStack {
+                Text("Delay")
+                TextField("Delay", value: $rule.delay, format: .number.grouping(.never)).volyField().frame(width: 60)
+                Stepper("ms", value: $rule.delay, in: 0...10000, step: 50)
+            }
             HStack {
                 Toggle("Once", isOn: $rule.once)
                 Spacer()
@@ -804,15 +1032,17 @@ struct NetworkPanel: View {
                 Text("\(rule.method) \(rule.host)\(rule.path) → \(rule.timeout ? "timeout" : String(rule.status))")
                     .font(VolyTheme.code()).foregroundStyle(VolyTheme.selection).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Button("Apply response") { run("mock_set", rule.arguments) }.disabled(matcherIssue != nil)
+                Button("Apply response") { run("mock_set", liveRule) }
+                    .disabled(issue != nil).opacity(issue == nil ? 1 : 0.45)
             }
-            if let issue = matcherIssue, !rule.host.isEmpty { notice(issue, VolyTheme.warning) }
+            if let issue, !rule.host.isEmpty || derivedRuleID != nil { notice(issue, VolyTheme.warning) }
             notice("Match the exact path and all listed conditions. Identical conditions replace an existing rule. Unsupported requests can still reach the server.", VolyTheme.dim)
         }.volyCard()
     }
 
     private var simulation: some View {
-        ScrollView {
+        let canRun = matcherIssue == nil && !rule.view.isEmpty
+        return ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 if !mocks.isEmpty { ruleList }
                 responseRule
@@ -827,12 +1057,12 @@ struct NetworkPanel: View {
                         }
                         Spacer()
                         Button("Run scenario") {
-                            var args = rule.arguments
+                            var args = liveRule
                             args["accessibility_id"] = .string(rule.view); args["url"] = .string(rule.url)
                             args["config"] = checks
                             args["expected_text"] = .string(rule.expectedText)
                             run("run_scenario", args)
-                        }.disabled(matcherIssue != nil || rule.view.isEmpty)
+                        }.disabled(!canRun).opacity(canRun ? 1 : 0.45)
                     }
                     notice("Without a link, trigger the request in the app within 10s. The rule is removed after verification.", VolyTheme.dim)
                 }.volyCard()
@@ -840,12 +1070,12 @@ struct NetworkPanel: View {
                     Text("All supported requests · \(rule.ttl)s").font(VolyTheme.title)
                     HStack {
                         Button("Offline") { run("throttle", ["offline": true, "ttl_seconds": .int(Int64(rule.ttl))]) }
-                        ForEach([300, 1000, 3000], id: \.self) { n in
+                        ForEach([300, 1000, 1500, 3000], id: \.self) { n in
                             Button("+\(n) ms") { run("throttle", ["delay_ms": .int(Int64(n)), "ttl_seconds": .int(Int64(rule.ttl))]) }
                         }
                     }
                 }.volyCard()
-            }.disabled(running)
+            }.disabled(running || workingFile)
         }
     }
 
@@ -853,48 +1083,85 @@ struct NetworkPanel: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= 32768,
-                  let body = String(data: try Data(contentsOf: url), encoding: .utf8),
-                  !body.isEmpty, MockForm.validBody(body) else {
-                message = "Choose a UTF-8 JSON file up to 32 KiB."
-                return
-            }
+        let limit = mockLimit
+        processFile {
+            let body = try await Task.detached(priority: .userInitiated) {
+                let input = try FileHandle(forReadingFrom: url)
+                defer { try? input.close() }
+                guard let data = try input.read(upToCount: limit + 1), data.count <= limit,
+                      let body = String(data: data, encoding: .utf8), !body.isEmpty else {
+                    throw InspectorError.unavailable("Choose a UTF-8 JSON file up to \(limit) B.")
+                }
+                if let issue = NetworkJSONCheck.problem(data) { throw InspectorError.unavailable(issue) }
+                return body
+            }.value
+            try Task.checkCancellation()
             rule.body = body
-            message = ""
-        } catch { message = error.localizedDescription }
+            missingBody = nil
+        }
+    }
+
+    private func processFile(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !workingFile else { return }
+        workingFile = true
+        message = ""
+        fileWork = Task {
+            defer { if !Task.isCancelled { workingFile = false; fileWork = nil } }
+            do { try await action() }
+            catch { if !Task.isCancelled { message = error.localizedDescription } }
+        }
     }
 
     private func file(save: Bool, config: Bool = false) {
-        do {
-            if save {
-                let panel = NSSavePanel(); panel.allowedContentTypes = [.json]; panel.nameFieldStringValue = "Scenario.json"
-                panel.message = "This file can contain personal data. Review the body, query and headers before sharing."
-                let source = derivedRuleID
-                guard panel.runModal() == .OK, let url = panel.url, derivedRuleID == source, rule.ready else { return }
+        if save {
+            let panel = NSSavePanel(); panel.allowedContentTypes = [.json]; panel.nameFieldStringValue = "Scenario.json"
+            panel.message = "This file can contain personal data. Review the body, query and headers before sharing."
+            let source = derivedRuleID
+            guard panel.runModal() == .OK, let url = panel.url, derivedRuleID == source, matcherIssue == nil else { return }
+            let draft = rule
+            processFile {
+                let data = try await Task.detached(priority: .userInitiated) {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                    return try encoder.encode(draft)
+                }.value
+                try Task.checkCancellation()
+                guard derivedRuleID == source else { return }
                 if source != nil, deadline.map({ $0 > .now }) != true { eraseDetails(); return }
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-                try encoder.encode(rule).write(to: url, options: .atomic)
-            } else {
-                let panel = NSOpenPanel(); panel.allowedContentTypes = [.json]
-                if panel.runModal() == .OK, let url = panel.url {
-                    let bytes = try Data(contentsOf: url)
-                    if config { checks = try JSONValue.parse(bytes) }
-                    else {
-                        rule = try JSONDecoder().decode(MockForm.self, from: bytes)
-                        showOperation = rule.operation_name != nil
-                        derivedRuleID = nil
-                        checks = nil
-                        message = ""
-                    }
-                }
+                try data.write(to: url, options: .atomic)
             }
-        } catch { message = error.localizedDescription }
+        } else {
+            let panel = NSOpenPanel(); panel.allowedContentTypes = [.json]
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            processFile {
+                let payload = try await Task.detached(priority: .userInitiated) {
+                    let input = try FileHandle(forReadingFrom: url)
+                    defer { try? input.close() }
+                    let maxSize = 12 * 1024 * 1024
+                    guard let data = try input.read(upToCount: maxSize + 1), data.count <= maxSize else {
+                        throw InspectorError.unavailable("Choose a JSON file up to 12 MiB.")
+                    }
+                    guard NetworkFields.withinJSONBudget(data) else { throw InspectorError.unavailable(NetworkJSONCheck.complexity) }
+                    if config { return (try JSONValue.parse(data), MockForm?.none) }
+                    return (JSONValue.null, try JSONDecoder().decode(MockForm.self, from: data))
+                }.value
+                try Task.checkCancellation()
+                if let draft = payload.1 {
+                    resetRule()
+                    rule = draft
+                    showOperation = draft.operation_name != nil
+                } else { checks = payload.0 }
+            }
+        }
     }
 
     private func run(_ action: String, _ args: [String: JSONValue] = [:]) {
         guard !running else { return }
+        if let source = args["from_id"]?.intValue,
+           !detailIDs.contains(source) || deadline.map({ $0 > .now }) != true {
+            eraseDetails()
+            return
+        }
         let peer = session.state.activePeerID
         if ["trace_clear", "network_capture", "curl_capture", "capture_launch"].contains(action)
             || (action == "trace_pause" && args["paused"] == true) {
@@ -917,7 +1184,10 @@ struct NetworkPanel: View {
                             : "Copied cURL. Review before sharing."
                     } else { message = "Could not copy the command." }
                 }
-                if action == "mock_set" { message = "Response rule applied. Trigger a matching request in the app." }
+                if action == "mock_set" {
+                    if let enabled = args["enabled"]?.boolValue { message = enabled ? "Response rule enabled." : "Response rule disabled." }
+                    else { message = "Response rule applied. Trigger a matching request in the app." }
+                }
                 if action == "mock_clear" { message = args["rule_id"] == nil ? "All response rules removed." : "Response rule removed." }
                 if action == "response_contract" {
                     guard args["id"]?.intValue == selection else { return }
@@ -946,7 +1216,7 @@ struct NetworkPanel: View {
                     selection = nil
                 }
                 updateCapture(page)
-                history.consume(page)
+                consume(page)
                 if page["inspect_json"] == false { contract = nil }
                 data = page; warning = ""
                 if history.cursor <= cursor || (page["events"]?.arrayValue?.count ?? 0) < 200 { break }
@@ -964,7 +1234,24 @@ func diagnosticMessage(_ error: Error) -> String {
     (error as? InspectorError)?.humanDescription ?? error.localizedDescription
 }
 
-private struct MockForm: Codable {
+nonisolated enum NetworkJSONCheck {
+    static let complexity = "Large JSON is too complex. Use up to 200,000 items and 128 levels of nesting."
+
+    static func problem(_ data: Data) -> String? {
+        guard NetworkFields.withinJSONBudget(data) else { return complexity }
+        guard (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) != nil else {
+            return "Enter valid JSON before applying this response."
+        }
+        return nil
+    }
+}
+
+nonisolated private struct MockRoute: Equatable {
+    let method, host, path: String
+}
+
+nonisolated private struct MockForm: Codable, Sendable {
+    var route: MockRoute { MockRoute(method: method, host: host, path: path) }
     var method = "GET", host = "", path = "/", body = "{}", url = "", view = "", expectedText = ""
     var status = 500, delay = 0, ttl = 60
     var timeout = false, once = true
@@ -978,13 +1265,7 @@ private struct MockForm: Codable {
         value.lowercased().range(of: #"^[a-z0-9][a-z0-9.-]{0,252}\z"#, options: .regularExpression) != nil
     }
 
-    static func validBody(_ value: String) -> Bool {
-        value.utf8.count <= 32768 && (value.isEmpty || (try? JSONValue.parse(Data(value.utf8))) != nil)
-    }
-
-    var ready: Bool { issue == nil }
-
-    var issue: String? {
+    @MainActor func issue(fieldLimit: Int) -> String? {
         guard Self.validHost(host) else { return "Enter a host without the scheme, port or path." }
         guard path.hasPrefix("/"), path.utf8.count <= 1024, !path.contains(":id"),
               !path.contains("REDACTED"), !path.contains(where: { $0.isWhitespace || "*?#…".contains($0) }) else {
@@ -994,15 +1275,14 @@ private struct MockForm: Codable {
         guard (0...10000).contains(delay), (1...300).contains(ttl) else {
             return "Use a delay up to 10 seconds and a lifetime up to 300 seconds."
         }
-        if let problem = query_params?.problem(header: false, mock: true) { return "Query · \(problem)" }
-        if let problem = request_headers?.problem(header: true, mock: true) { return "Request headers · \(problem)" }
+        if let problem = query_params?.problem(header: false, mock: true, limit: fieldLimit) { return "Query · \(problem)" }
+        if let problem = request_headers?.problem(header: true, mock: true, limit: fieldLimit) { return "Request headers · \(problem)" }
         if let name = operation_name, !name.isEmpty,
            name.range(of: #"^[_A-Za-z][_0-9A-Za-z]{0,127}\z"#, options: .regularExpression) == nil {
             return "Use a GraphQL name up to 128 ASCII characters, starting with a letter or underscore."
         }
         if !timeout {
-            if let problem = response_headers?.problem(header: true, mock: true) { return "Headers · \(problem)" }
-            if !Self.validBody(body) { return "Use valid JSON up to 32 KiB or leave the response empty." }
+            if let problem = response_headers?.problem(header: true, mock: true, limit: fieldLimit) { return "Headers · \(problem)" }
         }
         return nil
     }
@@ -1013,10 +1293,12 @@ private struct MockForm: Codable {
         path = event["path"]?.stringValue ?? "/"
     }
 
-    mutating func load(_ exchange: JSONValue) -> String {
+    @MainActor mutating func load(_ exchange: JSONValue, fieldLimit: Int) -> String {
         var notes: [String] = []
         let request = exchange["request"]
         if let url = request?["url"]?.stringValue, let parts = URLComponents(string: url) {
+            method = request?["method"]?.stringValue ?? method
+            host = parts.host ?? host
             path = parts.percentEncodedPath.isEmpty ? "/" : parts.percentEncodedPath
             if let query = request?["query"]?.arrayValue, !query.isEmpty {
                 var fields = NetworkFieldList()
@@ -1024,7 +1306,7 @@ private struct MockForm: Codable {
                     .init(name: $0["name"]?.stringValue ?? "", value: $0["value"]?.stringValue ?? "")
                 }
                 if !fields.rows.contains(where: { $0.name == "REDACTED" || $0.value == "REDACTED" }),
-                   fields.problem(header: false, mock: true) == nil {
+                   fields.problem(header: false, mock: true, limit: fieldLimit) == nil {
                     query_params = fields
                 } else {
                     notes.append("Add query conditions manually. Some fields cannot be matched.")
@@ -1038,17 +1320,14 @@ private struct MockForm: Codable {
         let values = exchange["response"]?["headers"]?.objectValue ?? [:]
         let safe = values.filter { ["content-type", "retry-after", "cache-control", "content-language"].contains($0.key.lowercased()) }
         let fields = NetworkFieldList(safe.compactMapValues(\.stringValue))
-        if !fields.rows.isEmpty, fields.problem(header: true, mock: true) == nil { response_headers = fields }
-        body = ""
-        if let json = exchange["response"]?["body"]?.stringValue, Self.validBody(json) {
-            body = json
-        } else {
-            notes.append("No supported JSON body to import. Enter one or use an empty response.")
-        }
+        if !fields.rows.isEmpty, fields.problem(header: true, mock: true, limit: fieldLimit) == nil { response_headers = fields }
+        // Keep the exact captured bytes even if the local agent cannot replay
+        // them. The editor explains limits and prevents applying invalid JSON.
+        body = exchange["response"]?["body"]?.stringValue ?? ""
         return notes.joined(separator: " ")
     }
 
-    var arguments: [String: JSONValue] {
+    @MainActor var arguments: [String: JSONValue] {
         var args: [String: JSONValue] = [
             "method": .string(method), "host": .string(host), "path": .string(path), "body": .string(timeout ? "" : body),
             "status": .int(Int64(status)), "delay_ms": .int(Int64(delay)), "ttl_seconds": .int(Int64(ttl)),
@@ -1086,6 +1365,31 @@ struct StructureTree: View {
                 }
             }
         }.font(VolyTheme.code()).textSelection(.enabled)
+    }
+}
+
+extension NetworkTraceWindow {
+    /// A pinned exchange may outlive both summary windows. Merge active, masked
+    /// metadata for display only. Do not advance the pagination cursor or count
+    /// recovered rows against the summary capacity.
+    func panelEvents(_ page: JSONValue, retained ids: Set<Int64>) -> [JSONValue] {
+        guard !ids.isEmpty, let retained = page["retained_events"]?.arrayValue, !retained.isEmpty else { return events }
+        let floor = page["cleared_through"]?.intValue ?? 0
+        let marks = page["marks"]?.objectValue ?? [:]
+        var missing = ids
+        for event in events {
+            if let id = event["id"]?.intValue { missing.remove(id) }
+            if missing.isEmpty { return events }
+        }
+        var extra: [JSONValue] = []
+        for row in retained.prefix(200) {
+            guard let id = row["id"]?.intValue, id > floor, missing.remove(id) != nil,
+                  var fields = row.objectValue else { continue }
+            if page["inspect_json"] != true { fields["shape"] = nil }
+            extra.append(NetworkAnalysis.annotate(.object(fields), marks: marks))
+        }
+        guard !extra.isEmpty else { return events }
+        return (extra + events).sorted { ($0["id"]?.intValue ?? 0) < ($1["id"]?.intValue ?? 0) }
     }
 }
 

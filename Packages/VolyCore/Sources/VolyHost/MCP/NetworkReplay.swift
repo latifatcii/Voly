@@ -36,9 +36,9 @@ enum NetworkReplay {
             throw ToolError("The original body was omitted. Specify the replacement body explicitly.")
         }
         if let value = input["body"] ?? request["body"] {
-            guard let body = value.stringValue, body.utf8.count <= 65536, !body.contains("\0"),
+            guard let body = value.stringValue, body.utf8.count <= HTTPRedaction.maxBody, !body.contains("\0"),
                   body.isEmpty || !["GET", "HEAD"].contains(method) else {
-                throw ToolError("Use a text body up to 64 KiB. GET and HEAD require an empty body.")
+                throw ToolError("Use a text body up to 5 MiB. GET and HEAD require an empty body.")
             }
             if !body.isEmpty { result["body"] = value }
         }
@@ -68,11 +68,15 @@ enum NetworkReplay {
             var data = Data()
             for try await byte in stream {
                 data.append(byte)
-                if data.count > 256 * 1024 { break }
+                if data.count > HTTPRedaction.maxBody { throw ToolError("Repeat response exceeds 5 MiB.") }
             }
-            let fields = HTTPRedaction.response(http, host: host.lowercased(), data: data, status: http.statusCode, failed: false)
-            return try JSONValue.parse(JSONSerialization.data(withJSONObject: fields))
-        } catch {
+            var fields = HTTPRedaction.response(http, host: host.lowercased(), data: data, status: http.statusCode, failed: false, bodyLimit:HTTPRedaction.maxBody, headerLimit:HTTPRedaction.detailHeaders)
+            // Keep a large Unicode body out of the Foundation dictionary writer.
+            let text = fields.removeValue(forKey:"body") as? String
+            var result = try JSONValue.parse(JSONSerialization.data(withJSONObject:fields)).objectValue ?? [:]
+            result["body"] = text.map(JSONValue.string)
+            return .object(result)
+        } catch let problem as ToolError { throw problem } catch {
             throw ToolError("Repeat failed (code \((error as NSError).code)). Check connectivity from this Mac before trying again.")
         }
     }

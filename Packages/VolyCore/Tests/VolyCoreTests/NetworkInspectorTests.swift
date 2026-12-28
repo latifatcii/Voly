@@ -173,7 +173,7 @@ final class NetworkInspectorTests: XCTestCase, @unchecked Sendable {
         post.setValue("application/graphql+json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         XCTAssertEqual(inspector.claimStub(post)?.id, "conditional")
         for body in [#"{"operationName":"loadcart"}"#, #"{"variables":{"operationName":"LoadCart"}}"#,
-                     #"{"operationName":"LoadCart"}"# + String(repeating: " ", count: 16_384), "{"] {
+                     #"{"operationName":"LoadCart"}"# + String(repeating: " ", count: 5 * 1024 * 1024), "{"] {
             post.httpBody = Data(body.utf8)
             XCTAssertEqual(inspector.claimStub(post)?.id, "fallback")
         }
@@ -208,7 +208,7 @@ final class NetworkInspectorTests: XCTestCase, @unchecked Sendable {
         }
         let replacement = rule.replacingOccurrences(of: "/orders", with: "/another-path")
         XCTAssertNotNil(try action("mock_set", replacement)["error"])
-        let excessive = Dictionary(uniqueKeysWithValues: (1...21).map { ("X-\($0)", "x") })
+        let excessive = Dictionary(uniqueKeysWithValues: (1...65).map { ("X-\($0)", "x") })
         let longName = String(repeating: "n", count: 129)
         let longValue = String(repeating: "v", count: 1025)
         for field in ["Set-Cookie", "AUTHORIZATION", "X-Api-Key", "X-Refresh-Token", "Host", "Content-Length",

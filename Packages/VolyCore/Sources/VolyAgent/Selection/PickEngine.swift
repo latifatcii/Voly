@@ -20,6 +20,10 @@ public final class PickEngine {
     unowned let registry: ObjectRegistry
     private weak var overlay: OverlayHost?
     private var pickWindow: UIWindow?
+    private weak var previousKeyWindow: UIWindow?
+    private var activationObserver: NSObjectProtocol?
+    private(set) var activeSession: UUID?
+    var isRequested: Bool { activeSession != nil || activationObserver != nil }
     /// When pick mode is active, we set `isUserInteractionEnabled = false` on every
     /// non-overlay window in the scene. This dict remembers the previous value so
     /// we can restore it on exit.
@@ -31,11 +35,35 @@ public final class PickEngine {
     }
 
     public func enter() {
-        guard pickWindow == nil else { return }
-        guard let scene = UIApplication.shared.connectedScenes
-            .first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene
-        else { return }
+        guard !isRequested else { return }
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) {
+            beginPicking(in: scene)
+            return
+        }
+        // Injection can finish before the app has an active scene. An exit or
+        // disconnection must also cancel this deferred entry.
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: UIScene.didActivateNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let scene = note.object as? UIWindowScene
+            MainActor.assumeIsolated {
+                guard let self, self.activationObserver != nil, let scene else { return }
+                self.cancelPendingEntry()
+                self.beginPicking(in: scene)
+            }
+        }
+    }
 
+    private func cancelPendingEntry() {
+        if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
+        activationObserver = nil
+    }
+
+    private func beginPicking(in scene: UIWindowScene) {
+        previousKeyWindow = scene.windows.first(where: { $0.isKeyWindow && !$0.isVolyOverlay })
+        let session = UUID()
+        activeSession = session
         let w = UIWindow(windowScene: scene)
         w.accessibilityIdentifier = SnapshotBuilder.overlayIdentifier
         w.windowLevel = UIWindow.Level.alert + 1
@@ -43,8 +71,9 @@ public final class PickEngine {
         w.frame = scene.coordinateSpace.bounds
         // Light tint so the user knows they're in pick mode.
         w.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.08)
-        let root = PickRootVC { [weak self] point in
-            self?.handleTap(at: point, in: scene)
+        let root = PickRootVC { [weak self, weak scene] point in
+            guard let self, self.activeSession == session, let scene else { return }
+            self.handleTap(at: point, in: scene)
         }
         w.rootViewController = root
         w.isUserInteractionEnabled = true
@@ -64,6 +93,10 @@ public final class PickEngine {
     }
 
     public func exit() {
+        cancelPendingEntry()
+        activeSession = nil
+        let scene = pickWindow?.windowScene
+        let ownedKey = pickWindow?.isKeyWindow == true
         pickWindow?.isHidden = true
         pickWindow?.resignKey()
         pickWindow = nil
@@ -74,16 +107,16 @@ public final class PickEngine {
         }
         suspendedWindowInteraction.removeAll(keepingCapacity: true)
 
-        // Restore the app's real key window.
-        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-           let realWindow = scene.windows.first(where: { !$0.isVolyOverlay }) {
-            realWindow.makeKey()
+        // Never steal focus from a new window presented by the app, another
+        // scene, or a window that was already key when a repeated exit arrived.
+        if ownedKey, let scene, let previousKeyWindow,
+           previousKeyWindow.windowScene === scene, !previousKeyWindow.isHidden {
+            previousKeyWindow.makeKey()
         }
-        // Note: we deliberately do NOT clear the selection highlight here.
-        // exit() runs after every successful pick (observePickNotifications in
-        // VolyAgentRuntime calls highlight() then pick.exit()), and clearing
-        // would erase the highlight instantly. Clearing is driven by the
-        // explicit Command.clearSelection path instead.
+        previousKeyWindow = nil
+        // Picks stay active across taps. Explicit exit and disconnection are
+        // both terminal, including when only a tree selection was highlighted.
+        overlay?.clear()
     }
 
     /// Sample UIKit's own hit-test path. No UIEvent or target action is

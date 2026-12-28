@@ -124,7 +124,7 @@ extension MCPToolbox {
         ("fields", enumList("Optional search scopes", NetworkField.searchable.map(\.rawValue))),
         ("mode", string("Search mode", options:["contains","wildcard","regex"])),
         ("case_sensitive", boolean("Match case exactly")), ("whole_word", boolean("Match whole words")),
-        ("limit", integer("Max occurrences, 1–500. Default 100."))
+        ("limit", integer("Limit text hits plus one per metadata-only exchange, 1–500. Default 100."))
     ] + filterInputs
 
     func filterTool(_ name: String, _ args: Arguments) async throws -> MCPToolResult {
@@ -166,13 +166,26 @@ extension MCPToolbox {
         for row in rows {
             try Task.checkCancellation()
             var data: JSONValue?
-            if details, let id = row["id"]?.intValue, ids.contains(id) { data = try await exchange(id,app) }
+            if details, let id = row["id"]?.intValue, ids.contains(id) { data = try await matchData(id,app,filter:filter) }
             if engine.matches(row, exchange:data) { results.append(row) }
             if engine.timedOut { throw NetworkFilterError("Pattern too complex. Simplify the expression.") }
         }
         if details { try await checkDetailAccess() }
         guard await inspector.allowsNetworkRead else { throw ToolError("Network access was revoked.") }
         return results
+    }
+
+    // Header, URL and query searches should never need multi-megabyte bodies.
+    private func matchData(_ id: Int64, _ app: MCPApp, filter: NetworkFilter, search: NetworkSearch? = nil) async throws -> JSONValue {
+        var fields = Set(filter.rules.filter(\.enabled).map(\.field))
+        for find in [filter.find,search].compactMap({ $0 }) {
+            if find.fields.isEmpty { return try await exchange(id,app) }
+            fields.formUnion(find.fields)
+        }
+        let request = fields.contains(.requestBody) || fields.contains(.operation)
+        let response = fields.contains(.responseBody)
+        return try await exchange(id,app,metadataOnly:!request && !response,
+                                  side: request == response ? nil : request ? "request" : "response")
     }
 
     func searchExchanges(_ args: Arguments, _ app: MCPApp) async throws -> MCPToolResult {
@@ -194,63 +207,68 @@ extension MCPToolbox {
         }
         let options = NetworkSearch(text:term, fields:fields, mode:mode, caseSensitive:args.bool("case_sensitive") ?? false,
                                     wholeWord:args.bool("whole_word") ?? false)
-        let urlOnly = fields == [.url]
-        if !urlOnly { try await checkDetailAccess() }
+        let summaryScope = !fields.isEmpty && fields.isSubset(of: [.url, .method, .status])
+        if !summaryScope { try await checkDetailAccess() }
         let search = try NetworkSearchEngine(options)
-        let filter = try NetworkFilterEngine(try await criteria(args))
+        let criteria = try await criteria(args)
+        let filter = try NetworkFilterEngine(criteria)
         let (events, page) = try await archivedEvents(app)
         var groups: [JSONValue] = []
         var count = 0
+        var occurrences = 0
         var truncated = false
-        let keyed = Dictionary(events.compactMap { row in row["id"]?.intValue.map { ($0,row) } }, uniquingKeysWith: { _,last in last })
-        let available = (page["details_ids"]?.arrayValue ?? []).prefix(20).compactMap(\.intValue)
-        let captured = Set(available)
-        let ids = urlOnly ? events.compactMap { $0["id"]?.intValue } : available
+        let floor = page["cleared_through"]?.intValue ?? 0
+        let captured = Set((page["details_ids"]?.arrayValue ?? []).prefix(200).compactMap(\.intValue).filter { $0 > floor })
+        let extra = (page["retained_events"]?.arrayValue ?? []).prefix(200).filter {
+            $0["id"]?.intValue.map(captured.contains) == true
+        }
+        let keyed = Dictionary((extra + events).compactMap { row in row["id"]?.intValue.map { ($0,row) } },
+                               uniquingKeysWith: { _,last in last })
+        let canMatchSummary = fields.isEmpty || !fields.isDisjoint(with:[.method,.status,.url])
+        let ids = (canMatchSummary ? captured.union(keyed.keys) : captured).sorted()
         let canReadDetails = await inspector.allowsNetworkDetails
-        var usedDetails = false
+        var usedDetails = Set<Int64>()
         for number in ids {
             try Task.checkCancellation()
             let id = JSONValue.int(number)
             var data: JSONValue?
-            if canReadDetails && captured.contains(number) {
-                data = try await exchange(number, app)
-                usedDetails = true
-            } else if !urlOnly { try await checkDetailAccess() }
+            if canReadDetails && captured.contains(number) && (!summaryScope || fields.contains(.url) || criteria.usesExchange) {
+                data = try await matchData(number,app,filter:criteria,search:options)
+                usedDetails.insert(number)
+            } else if !summaryScope { try await checkDetailAccess() }
             let event = keyed[number] ?? ["id":id]
             let include = filter.matches(event, exchange:data)
             guard !filter.timedOut else { throw NetworkFilterError("Filter timed out. Simplify the expression.") }
             guard include else { continue }
-            let hits = search.hits(event, exchange:data, limit: limit - count + 1)
+            let metadata = search.metadataFields(event)
+            let hits = search.hits(event, exchange:data, limit:limit - count + 1)
             guard !search.timedOut else { throw NetworkFilterError("Search timed out. Simplify the expression.") }
-            if hits.count > limit - count { truncated = true }
+            guard !hits.isEmpty || !metadata.isEmpty else { continue }
+            if count == limit { truncated = true; break }
             let visible = hits.prefix(limit - count)
-            var names = Set(visible.map(\.field.path))
-            if fields.isEmpty && mode == .contains && !options.caseSensitive && !options.wholeWord {
-                for side in ["request","response"] {
-                    for key in ["method","status"] {
-                        if let value = data?[side]?[key], String(decoding:value.encoded(),as:UTF8.self).localizedCaseInsensitiveContains(term) {
-                            names.insert(side + "." + key)
-                        }
-                    }
-                }
-            }
-            if !names.isEmpty {
-                groups.append(["id": id, "fields": .array(names.sorted().map(JSONValue.string)),
-                               "hits": .array(visible.map(\.json))])
-                count += visible.count
-            }
+            let names = Set(visible.map(\.field.path) + metadata.map(\.path))
+            groups.append(["id":id,"fields":.array(names.sorted().map(JSONValue.string)),
+                           "hits":.array(visible.map(\.json))])
+            occurrences += visible.count
+            count += max(1, visible.count)
+            truncated = visible.count < hits.count
             if truncated { break }
         }
-        if usedDetails || !urlOnly { try await checkDetailAccess() }
+        if !usedDetails.isEmpty { try await validateRetained(app,details:usedDetails) }
+        else if !summaryScope { try await checkDetailAccess() }
         guard await inspector.allowsNetworkRead else { throw ToolError("Network access was revoked.") }
-        return .report("\(count) occurrences in \(groups.count) exchanges. Offsets are UTF-16 in the original filtered string.",
-                       data: ["matches": .array(groups), "count": .int(Int64(count)), "truncated": .bool(truncated)])
+        return .report("\(occurrences) text occurrences in \(groups.count) exchanges. Offsets are UTF-16 in the original filtered string.",
+                       data: ["matches": .array(groups), "count": .int(Int64(count)),
+                              "matched_exchange_count": .int(Int64(groups.count)), "occurrence_count": .int(Int64(occurrences)),
+                              "pending_ids": page["pending_ids"] ?? [], "truncated": .bool(truncated)])
     }
 }
 
 private extension NetworkField {
     var path: String {
         switch self {
+        case .method: "request.method"
+        case .status: "response.status"
         case .url: "request.url"
         case .query: "request.query"
         case .requestHeaders: "request.headers"

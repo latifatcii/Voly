@@ -129,6 +129,70 @@ public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
         return IosScreenBoundsOnScreen(frame: cocoaRect)
     }
 
+    /// CGWindowName can be unavailable without Screen Recording access.
+    /// Use existing Accessibility permission only, never prompt on focus.
+    func deviceUDID(for front: OnScreenWindow, among devices: [SimDevice], deviceHub: Bool) -> String? {
+        guard AccessibilityTrust.isTrusted(prompt: false) else { return nil }
+        let app = AXUIElementCreateApplication(front.ownerPID)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &ref) == .success,
+              let windows = ref as? [AXUIElement],
+              let window = activeWindow(of: app, frontmost: front, among: windows)
+        else { return nil }
+
+        let labels = strings(of: window, attributes: [kAXTitleAttribute, kAXIdentifierAttribute, kAXDescriptionAttribute])
+        if let id = SimulatorFocus.udid(among: devices, labels: labels) { return id }
+        guard deviceHub else { return nil }
+        return SimulatorFocus.udid(among: devices, labels: selectedDeviceLabels(in: window))
+    }
+
+    /// The Hub's main window can have a generic title. Only the selected
+    /// sidebar row and display wrapper can identify its current device.
+    /// Never walk unselected rows or the running app's accessibility tree.
+    private func selectedDeviceLabels(in window: AXUIElement) -> [String] {
+        var labels = [String]()
+        var remaining = 80
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.15
+
+        func visit(_ node: AXUIElement, selected: Bool, depth: Int) {
+            guard remaining > 0, depth < 16, ProcessInfo.processInfo.systemUptime < deadline else { return }
+            remaining -= 1
+            let roles = strings(of: node, attributes: [kAXRoleAttribute, kAXSubroleAttribute])
+            guard roles.count == 2 else { return }
+            let role = roles[0], subrole = roles[1]
+            if selected || subrole == IosScreenRegionFinder.displaySubrole {
+                labels += strings(of: node, attributes: [
+                    kAXTitleAttribute, kAXIdentifierAttribute, kAXDescriptionAttribute, kAXValueAttribute
+                ]).filter { !$0.isEmpty }
+            }
+            guard subrole != IosScreenRegionFinder.displaySubrole else { return }
+            let attribute: String
+            switch role {
+            case kAXOutlineRole, kAXTableRole: attribute = kAXSelectedRowsAttribute
+            case kAXListRole: attribute = kAXSelectedChildrenAttribute
+            default:
+                guard IosScreenRegionFinder.isWorthLookingInto(role: role, subrole: subrole) else { return }
+                attribute = kAXChildrenAttribute
+            }
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, attribute as CFString, &ref) == .success,
+                  let children = ref as? [AXUIElement] else { return }
+            for child in children.prefix(remaining) {
+                visit(child, selected: selected || attribute != kAXChildrenAttribute, depth: depth + 1)
+            }
+        }
+        visit(window, selected: false, depth: 0)
+        return labels
+    }
+
+    private func strings(of element: AXUIElement, attributes: [String]) -> [String] {
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &values) == .success,
+              let values = values as? [Any] else { return [] }
+        return values.map { $0 as? String ?? "" }
+    }
+
     private func dumpTree(_ element: AXUIElement, depth: Int) {
         guard depth < 20 else { return }
         func string(_ attribute: String) -> String {
@@ -197,29 +261,39 @@ public final class AXSimulatorLocator: SimulatorLocator, @unchecked Sendable {
         return AXElementSnapshot(role: role, subrole: subrole, frame: frame, children: children)
     }
 
-    /// The Accessibility element for the simulator window the user is
-    /// working in: the one matching the frontmost device window, else the
-    /// app's focused or main window, else the first usable one.
+    /// AXWindows need not be in stacking order. In particular, two compact
+    /// Device Hub windows can have identical frames, even on different Spaces.
     private func activeWindow(
         of axApp: AXUIElement, frontmost: OnScreenWindow?, among windows: [AXUIElement]
     ) -> AXUIElement? {
-        if let frontmost {
-            let match = windows.first { window in
-                guard let frame = windowFrameTopLeft(window) else { return false }
-                return abs(frame.minX - frontmost.bounds.minX) < 2 && abs(frame.minY - frontmost.bounds.minY) < 2
-                    && abs(frame.width - frontmost.bounds.width) < 2 && abs(frame.height - frontmost.bounds.height) < 2
-            }
-            if let match { return match }
-        }
-        for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+        func index(_ attribute: String) -> Int? {
             var ref: CFTypeRef?
-            if AXUIElementCopyAttributeValue(axApp, attribute as CFString, &ref) == .success,
-               let value = ref, CFGetTypeID(value) == AXUIElementGetTypeID() {
-                let window = value as! AXUIElement
-                if isWindowUsable(window) { return window }
-            }
+            guard AXUIElementCopyAttributeValue(axApp, attribute as CFString, &ref) == .success,
+                  let value = ref, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return windows.firstIndex { CFEqual($0, value) }
         }
-        return windows.first(where: { isWindowUsable($0) }) ?? windows.first
+        let frames = windows.map { isWindowUsable($0) ? windowFrameTopLeft($0) : nil }
+        let selected = Self.activeWindowIndex(
+            frames: frames, frontmost: frontmost?.bounds,
+            focused: index(kAXFocusedWindowAttribute), main: index(kAXMainWindowAttribute)
+        )
+        return selected.map { windows[$0] }
+    }
+
+    static func activeWindowIndex(frames: [CGRect?], frontmost: CGRect?, focused: Int?, main: Int?) -> Int? {
+        func matches(_ index: Int) -> Bool {
+            guard frames.indices.contains(index), let frame = frames[index] else { return false }
+            guard let frontmost else { return true }
+            return abs(frame.minX - frontmost.minX) < 2 && abs(frame.minY - frontmost.minY) < 2
+                && abs(frame.width - frontmost.width) < 2 && abs(frame.height - frontmost.height) < 2
+        }
+        if let focused, matches(focused) { return focused }
+        if let main, matches(main) { return main }
+        let candidates = frames.indices.filter(matches)
+        // If AX gives no focus information, the first of two overlapping
+        // windows could be a different device entirely.
+        guard frontmost == nil || candidates.count == 1 else { return nil }
+        return candidates.first
     }
 
     private func isWindowUsable(_ window: AXUIElement) -> Bool {

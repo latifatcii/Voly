@@ -63,12 +63,34 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
     private var forwarded = false
     private var delegateID: ObjectIdentifier?
     private var applied = false
-    private var delayedResumePending = false
     private var delayedResumeSuspended = false
     private var delayElapsed = false
+    private var delayedTask: URLSessionTask?
+    private var throttle = Wait()
+    private var mockDelay = Wait()
     private var stub: NetworkInspector.Stub?
+
+    /// Record actual waits, including scheduler latency and early cancellation.
+    /// Accessed under the observation lock, independent of the current rule.
+    private struct Wait {
+        private var began: ContinuousClock.Instant?
+        private var elapsed: Duration = .zero
+
+        mutating func begin() { began = .now }
+        mutating func stop(at end: ContinuousClock.Instant = .now) {
+            guard let began else { return }
+            elapsed += began.duration(to: end)
+            self.began = nil
+        }
+
+        func duration(until end: ContinuousClock.Instant) -> Duration {
+            elapsed + (began?.duration(to: end) ?? .zero)
+        }
+    }
+
     private static let attachLock = NSLock()
     nonisolated(unsafe) private static var key: UInt8 = 0
+    nonisolated(unsafe) private static var setupKey: UInt8 = 0
     // URLProtocol middleware can forward one task through another session.
     // Only link explicit descendants, never coalesce by URL or timing.
     private static let forwardingKey = "dev.voly.agent.forwarding"
@@ -101,55 +123,83 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
     }
 
     static func existing(_ task: URLSessionTask) -> VolyTaskObservation? {
-        objc_getAssociatedObject(task, &key) as? VolyTaskObservation
+        // Publish and read the initialized Swift object under the same
+        // short lock, including concurrent resume and delegate callbacks.
+        attachLock.withLock { objc_getAssociatedObject(task, &key) as? VolyTaskObservation }
+    }
+
+    /// Serialize competing resume/protocol hooks only for this task. A large
+    /// POST must not hold the process-wide lock while its body is filtered.
+    private static func setupLock(for task: URLSessionTask) -> NSLock {
+        attachLock.withLock {
+            if let lock = objc_getAssociatedObject(task, &setupKey) as? NSLock { return lock }
+            let lock = NSLock()
+            objc_setAssociatedObject(task, &setupKey, lock, .OBJC_ASSOCIATION_RETAIN)
+            return lock
+        }
     }
 
     /// Attach at most once even after an app suspends and resumes its task.
     static func attach(_ task: URLSessionTask) -> VolyTaskObservation? {
         guard existing(task) == nil, let request = task.originalRequest ?? task.currentRequest else { return nil }
+        let origin = NetworkInspector.Origin()
         let parent = parent(of: request)
         // Foundation turns an inline body into a stream before invoking a
         // protocol. Export the caller's original request without reading it.
         let source = request.httpBodyStream != nil ? parent?.source ?? task : task
         let original = source.originalRequest ?? request
-        let item: VolyTaskObservation? = attachLock.withLock {
-            guard existing(task) == nil,
-                  let start = NetworkInspector.shared.begin(original, upload: task is URLSessionUploadTask || source is URLSessionUploadTask)
-            else { return nil }
-            let item = VolyTaskObservation(start: start, source: source)
+        return setupLock(for: task).withLock {
+            guard existing(task) == nil else { return nil }
+            // An explicitly linked child, with identical method and URL, owns
+            // the original start, wait and opaque capture ticket. Reserving a
+            // second slot can evict an unrelated request or leak the first
+            // into a new capture that started while the task was delayed.
+            var inherited: (start: NetworkInspector.Start, throttle: Wait)?
+            var alreadyDelayed = false
             if let parent {
-                // Keep every actual attempt, including retries. The wrapper
-                // did not issue another request or apply another mock.
-                let suppress = parent.lock.withLock {
-                    guard !parent.completed else { return false }
-                    item.delayElapsed = parent.delayElapsed
-                    guard !parent.forwarded else { return false }
+                parent.lock.withLock {
+                    guard !parent.completed else { return }
+                    alreadyDelayed = parent.delayElapsed
+                    guard !parent.forwarded else { return }
                     parent.forwarded = true
-                    return true
+                    inherited = (parent.start, parent.throttle)
                 }
-                if suppress { NetworkInspector.shared.discard(parent.start) }
             }
-            objc_setAssociatedObject(task, &key, item, .OBJC_ASSOCIATION_RETAIN)
+            // A retry gets its own record and clock, without a duplicate wait.
+            let upload = task is URLSessionUploadTask || source is URLSessionUploadTask
+            guard let start = inherited?.start ?? NetworkInspector.shared.begin(
+                original, upload: upload, origin: origin, deferLargeBody: Thread.isMainThread)
+                else { return nil }
+            let item = VolyTaskObservation(start: start, source: source)
+            item.delayElapsed = alreadyDelayed
+            if let inherited { item.throttle = inherited.throttle }
+            observe(task, with: item)
+            attachLock.withLock {
+                objc_setAssociatedObject(task, &key, item, .OBJC_ASSOCIATION_RETAIN)
+                objc_setAssociatedObject(task, &setupKey, nil, .OBJC_ASSOCIATION_RETAIN)
+            }
             return item
         }
-        if let item, let completion = DataCompletion.take(from: task) {
+    }
+
+    private static func observe(_ task: URLSessionTask, with item: VolyTaskObservation) {
+        if let completion = DataCompletion.take(from: task) {
             // CFNetwork may announce completion before it delivers the data.
             // In that case the callback owns the final result and JSON shape.
             completion.item = item
-        } else if let item, let ticket = item.start.ticket,
+        } else if let ticket = item.start.ticket,
                   NetworkInspector.shared.acceptsDelegateData(ticket),
                   let delegate = DelegateDelivery.observe(task) {
             // Delegate callbacks can be queued behind KVO's .completed.
             // The final delegate callback owns completion in this case.
             item.lock.withLock { item.delegateID = ObjectIdentifier(delegate) }
-        } else if let item {
+        } else {
             // The KVO change dictionary can omit newValue even when the task
             // reached .completed (notably async/await). Read the property.
             item.observation = task.observe(\.state, options: []) { [weak item] task, _ in
                 if task.state == .completed { item?.complete(task) }
             }
         }
-        return item
     }
 
     /// A second resume during artificial latency must not bypass the timer.
@@ -159,14 +209,18 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
         return lock.withLock {
             guard !completed, !delayElapsed else { return false }
             delayedResumeSuspended = false
-            guard !delayedResumePending else { return true }
-            delayedResumePending = true
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(start.delay)) { [self] in
-                let resume = lock.withLock {
-                    delayElapsed = true
-                    return !completed && !delayedResumeSuspended
+            guard delayedTask == nil else { return true }
+            delayedTask = task
+            throttle.begin()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(start.delay)) { [weak self] in
+                guard let self else { return }
+                let resume = self.lock.withLock { () -> URLSessionTask? in
+                    self.throttle.stop()
+                    self.delayElapsed = true
+                    defer { self.delayedTask = nil }
+                    return !self.completed && !self.delayedResumeSuspended ? self.delayedTask : nil
                 }
-                if resume && task.state == .suspended { task.voly_resume() }
+                if let resume, resume.state == .suspended { resume.voly_resume() }
             }
             return true
         }
@@ -174,7 +228,7 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
 
     func suspendDelay() -> Bool {
         lock.withLock {
-            guard delayedResumePending, !delayElapsed, !completed else { return false }
+            guard delayedTask != nil, !delayElapsed, !completed else { return false }
             delayedResumeSuspended = true
             return true
         }
@@ -195,20 +249,26 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
         }
     }
 
+    func beginMockDelay() { lock.withLock { if !completed { mockDelay.begin() } } }
+    func endMockDelay() { lock.withLock { mockDelay.stop() } }
+
     func ownsDelegate(_ receiver: AnyObject) -> Bool {
-        lock.withLock { !completed && delegateID == ObjectIdentifier(receiver) }
+        lock.withLock { !completed && !forwarded && delegateID == ObjectIdentifier(receiver) }
     }
 
     func delivered() { lock.withLock { applied = true } }
 
     func complete(_ task: URLSessionTask?, data: Data? = nil, response: URLResponse? = nil, error: Error? = nil) {
-        let (shouldFinish, appliedStub) = lock.withLock { () -> (Bool, NetworkInspector.Stub?) in
-            guard !completed else { return (false, nil) }
+        let timing = lock.withLock { () -> (ContinuousClock.Instant, Duration, Duration, NetworkInspector.Stub?)? in
+            guard !completed else { return nil }
+            let end = ContinuousClock.now
             completed = true
+            delayedTask = nil
             defer { stub = nil }
-            return (!forwarded, applied ? stub : nil)
+            guard !forwarded else { return nil }
+            return (end, throttle.duration(until: end), mockDelay.duration(until: end), applied ? stub : nil)
         }
-        guard shouldFinish else { return }
+        guard let (end, globalWait, mockWait, appliedStub) = timing else { return }
         let http = (response ?? task?.response) as? HTTPURLResponse
         let code = (error ?? task?.error).map { ($0 as NSError).code }
         let confirmed = appliedStub.map {
@@ -221,7 +281,9 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
                                        bytes: max(task?.countOfBytesReceived ?? 0, Int64(data?.count ?? 0)),
                                        error: code, shape: schema, ruleID: confirmed ? appliedStub?.id : nil,
                                        ruleInstance: appliedStub?.instance, response: http,
-                                       data: data ?? (confirmed ? appliedStub?.data : nil))
+                                       data: data ?? (confirmed ? appliedStub?.data : nil),
+                                       end: end, throttle: globalWait, mockDelay: mockWait,
+                                       deferLargeBody: Thread.isMainThread)
     }
 }
 
@@ -414,13 +476,19 @@ private final class VolyResponseProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let task, let stub = VolyTaskObservation.existing(task)?.pendingStub() else {
+        guard let task, let item = VolyTaskObservation.existing(task), let stub = item.pendingStub() else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotLoadFromNetwork))
             return
         }
         if stub.delay == 0 { deliver(stub) }
         else {
-            let delivery = DispatchWorkItem { [weak self] in self?.deliver(stub) }
+            item.beginMockDelay()
+            // A cancelled timer must not keep the response payload alive.
+            let delivery = DispatchWorkItem { [weak self, weak item] in
+                guard let self, let item, let pending = item.pendingStub() else { return }
+                item.endMockDelay()
+                self.deliver(pending)
+            }
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(stub.delay),
                                                                 execute: delivery)
         }
@@ -455,6 +523,11 @@ private final class VolyResponseProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    override func stopLoading() { cancellation.withLock { stopped = true } }
+    override func stopLoading() {
+        cancellation.withLock {
+            stopped = true
+            if let task { VolyTaskObservation.existing(task)?.endMockDelay() }
+        }
+    }
 }
 #endif

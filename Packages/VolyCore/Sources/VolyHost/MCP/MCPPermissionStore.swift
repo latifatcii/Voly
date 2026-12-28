@@ -33,7 +33,7 @@ public enum MCPPermission: String, CaseIterable, Sendable {
         case .network: "Read HTTP summaries and response structure for the selected app."
         case .curl: "Export request details from a short-lived capture. Requires network summaries. Starting a capture also requires editing access."
         case .filters: "List and use named network filters. Saved terms may contain private data. Editing requires full access."
-        case .details: "Inspect short-lived, filtered HTTP headers and bodies for a chosen host. These can include personal data. Requires network summaries."
+        case .details: "Inspect short-lived, filtered HTTP headers and bodies for explicitly chosen hosts. These can include personal data. Requires network summaries."
         case .simulation: "Control network recording, mocks and delays. Requires network summaries and editing access."
         case .device: "Control simulators and emulators. Actions like recording and changing location also require editing access."
         case .console: "Read recent logs for the selected app. Logs may contain private information."

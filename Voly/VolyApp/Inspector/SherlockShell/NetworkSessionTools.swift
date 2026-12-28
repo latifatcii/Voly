@@ -10,15 +10,12 @@ extension MCPSessionBridge {
         let alert = NSAlert()
         alert.messageText = "Send one request from this Mac?"
         alert.informativeText = "Source: \(app.name). This may change real server data. Check the destination and contents. No saved credentials, cookies or redirects. Voly uses URLSession to send the request shown below."
-        let scroll = NSTextView.scrollableTextView()
-        scroll.frame = NSRect(x: 0, y: 0, width: 530, height: 240)
-        if let view = scroll.documentView as? NSTextView {
-            view.isEditable = false
-            view.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-            view.string = preview
-            view.textContainerInset = NSSize(width: 8, height: 8)
-        }
-        alert.accessoryView = scroll
+        // The cURL preview can include a multi-megabyte JSON draft. Reuse
+        // the same paged viewer as the inspector to avoid blocking the alert.
+        let body = NetworkBodyView(raw: preview).frame(width: 530, height: 240)
+        let previewView = NSHostingView(rootView: body)
+        previewView.frame = NSRect(x: 0, y: 0, width: 530, height: 240)
+        alert.accessoryView = previewView
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Send Once")
         NSApp.activate(ignoringOtherApps: true)
@@ -248,7 +245,12 @@ struct NetworkSessionTools: View {
                 ["id": .int(a), "other_id": .int(b), "include_details": .bool(details)])
             try Task.checkCancellation()
             title = "#\(a) → #\(b)   ·   " + reply.text
-            result = String(decoding: (reply.structuredContent ?? .null).encoded(), as: UTF8.self)
+            let comparison = reply.structuredContent ?? .null
+            let text = await Task.detached(priority: .userInitiated) {
+                String(decoding: comparison.encoded(), as: UTF8.self)
+            }.value
+            try Task.checkCancellation()
+            result = text
             panel = .output
         }
     }
@@ -272,7 +274,7 @@ struct NetworkSessionTools: View {
     }
 
     private func save(_ detailed: Bool) {
-        let source = session.state.activePeerID
+        guard let source = session.state.activePeerID else { return }
         let rows = visible
         guard !rows.isEmpty else { return }
         let save = NSSavePanel()
@@ -281,25 +283,7 @@ struct NetworkSessionTools: View {
         guard save.runModal() == .OK, let url = save.url, source == session.state.activePeerID else { return }
         let selectedIDs = detailed ? Set(rows.compactMap { $0["id"]?.intValue }) : nil
         perform(requiring: selectedIDs) {
-            var details: [Int64: JSONValue] = [:]
-            if detailed {
-                let page = try await session.runInspectorTool("trace_read", ["limit": 1])
-                try Task.checkCancellation()
-                let ids = Set(page.structuredContent?["details_ids"]?.arrayValue?.compactMap(\.intValue) ?? [])
-                for row in rows {
-                    guard let id = row["id"]?.intValue, ids.contains(id) else { continue }
-                    let data = try await session.runInspectorTool("network_details", ["id": .int(id)])
-                    try Task.checkCancellation()
-                    details[id] = data.structuredContent
-                }
-                guard !details.isEmpty else { throw InspectorError.unavailable("No active captures in this selection.") }
-            }
-            guard !Task.isCancelled, source == session.state.activePeerID else { return }
-            let archive = await Task.detached(priority: .userInitiated) {
-                [details] in NetworkArchive.har(rows, details: details).encoded()
-            }.value
-            guard !Task.isCancelled, source == session.state.activePeerID else { return }
-            try archive.write(to: url, options: .atomic)
+            try await NetworkHARFile.save(rows, detailed: detailed, source: source, session: session, to: url)
         }
     }
 
@@ -311,12 +295,7 @@ struct NetworkSessionTools: View {
             let entries = try await Task.detached(priority: .userInitiated) {
                 let file = try FileHandle(forReadingFrom: url)
                 defer { try? file.close() }
-                guard let data = try file.read(upToCount: 16_777_217), data.count <= 16_777_216,
-                      let entries = try JSONValue.parse(data)["log"]?["entries"]?.arrayValue,
-                      entries.count <= 5000, !entries.isEmpty else {
-                    throw InspectorError.unavailable("Choose a HAR with 1–5,000 entries, up to 16 MiB.")
-                }
-                return entries
+                return try NetworkHARFile.entries(file.read(upToCount: NetworkHARFile.maxBytes + 1) ?? Data())
             }.value
             try Task.checkCancellation()
             imported = entries
@@ -325,9 +304,89 @@ struct NetworkSessionTools: View {
     }
 }
 
-private struct NetworkHARReader: View {
+nonisolated enum NetworkHARFile {
+    static let maxBytes = 32 * 1024 * 1024
+
+    static func encode(_ rows: [JSONValue], details: [Int64: JSONValue]) throws -> Data {
+        let data = NetworkArchive.har(rows, details: details).encoded()
+        guard data.count <= maxBytes else {
+            throw InspectorError.unavailable("HAR exceeds 32 MiB. Narrow the visible selection before exporting.")
+        }
+        guard NetworkFields.withinJSONBudget(data) else {
+            throw InspectorError.unavailable(NetworkJSONCheck.complexity + " Narrow the export filter.")
+        }
+        return data
+    }
+
+    @MainActor
+    static func save(_ rows: [JSONValue], detailed: Bool, source: String, session: InspectorSession, to url: URL) async throws {
+        func checkPeer() throws {
+            try Task.checkCancellation()
+            guard source == session.state.activePeerID else { throw InspectorError.unavailable("The selected app changed.") }
+        }
+        func activeCapture() async throws -> (id: String?, ids: Set<Int64>) {
+            try checkPeer()
+            let page = try await session.runInspectorTool("trace_read", ["limit": 1])
+            try checkPeer()
+            guard let data = page.structuredContent, data["paused"] != true, data["details_enabled"] != false,
+                  let ids = data["details_ids"]?.arrayValue else {
+                throw InspectorError.unavailable("Capture ended. Review the current capture before exporting.")
+            }
+            let floor = data["cleared_through"]?.intValue ?? 0
+            return (data["capture_id"]?.stringValue, Set(ids.compactMap(\.intValue).filter { $0 > floor }))
+        }
+
+        try checkPeer()
+        var details: [Int64: JSONValue] = [:]
+        var captureID: String?
+        if detailed {
+            let active = try await activeCapture()
+            captureID = active.id
+            for row in rows {
+                guard let id = row["id"]?.intValue, active.ids.contains(id) else { continue }
+                let reply = try await session.runInspectorTool("network_details", ["id": .int(id)])
+                try checkPeer()
+                guard let exchange = reply.structuredContent, exchange["id"] == .int(id) else {
+                    throw InspectorError.unavailable("The selected exchange is no longer available.")
+                }
+                details[id] = exchange
+            }
+            guard !details.isEmpty else { throw InspectorError.unavailable("No active captures in this selection.") }
+        }
+        let archive = try await Task.detached(priority: .userInitiated) { [details] in
+            try encode(rows, details: details)
+        }.value
+        // Encoding can outlast a capture. Never rely on the panel's last poll
+        // or write a partial archive if one of the borrowed exchanges expired.
+        if detailed {
+            let live = try await activeCapture()
+            guard live.id == captureID, Set(details.keys).isSubset(of: live.ids) else {
+                throw InspectorError.unavailable("Capture ended or an exchange was evicted. Review the current capture.")
+            }
+        }
+        try checkPeer()
+        let writer = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            try archive.write(to: url, options: .atomic)
+        }
+        try await withTaskCancellationHandler { try await writer.value } onCancel: { writer.cancel() }
+    }
+
+    static func entries(_ data: Data) throws -> [JSONValue] {
+        guard data.count <= maxBytes else { throw InspectorError.unavailable("Choose a HAR up to 32 MiB.") }
+        guard NetworkFields.withinJSONBudget(data) else { throw InspectorError.unavailable(NetworkJSONCheck.complexity) }
+        guard let entries = try JSONValue.parse(data)["log"]?["entries"]?.arrayValue,
+              entries.count <= 5000, !entries.isEmpty else {
+            throw InspectorError.unavailable("Choose a HAR with 1–5,000 entries, up to 32 MiB.")
+        }
+        return entries
+    }
+}
+
+struct NetworkHARReader: View {
     let entries: [JSONValue]
     @State private var selected: Int? = 0
+    @State private var display: String?
     @State private var query = ""
     var body: some View {
         Text("Offline HAR · \(entries.count) entries").font(.headline)
@@ -344,7 +403,18 @@ private struct NetworkHARReader: View {
             }
         }.frame(height: 138)
         if let selected, entries.indices.contains(selected) {
-            NetworkBodyView(raw: String(decoding: entries[selected].encoded(), as: UTF8.self)).id(selected).frame(height: 260)
+            Group {
+                if let display { NetworkBodyView(raw: display) }
+                else { ProgressView() }
+            }.id(selected).frame(height: 260)
+                .task(id: selected) {
+                    display = nil
+                    let entry = entries[selected]
+                    let text = await Task.detached(priority: .userInitiated) {
+                        String(decoding: entry.encoded(), as: UTF8.self)
+                    }.value
+                    if !Task.isCancelled { display = text }
+                }
         }
     }
 }
@@ -378,7 +448,7 @@ private struct NetworkWaterfall: View {
                             }.frame(height: 16)
                             Text("\(Int(duration)) ms").monospacedDigit().frame(width: 72, alignment: .trailing)
                         }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).help(NetworkAnalysis.route(row))
+                    }.buttonStyle(.plain).help(NetworkTiming.breakdown(row) ?? NetworkAnalysis.route(row))
                 }
             }
         }.frame(height: 330)

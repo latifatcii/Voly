@@ -34,11 +34,19 @@ actor WebSocketClient {
     private var connection: NWConnection?
     private var nextID: UInt64 = 1
     private var pending: [UInt64: CheckedContinuation<Response, Error>] = [:]
-    private var eventContinuation: AsyncStream<Event>.Continuation?
-    nonisolated let events: AsyncStream<Event>
+    // Events can wait in the stream while the UI loads a hierarchy. Bind
+    // pointer input to the acknowledged entry, even across a fast reopen.
+    struct ReceivedEvent: Sendable {
+        let event: Event
+        let pickSession: UUID?
+    }
+    private var pendingEntry: (id: UInt64, session: UUID)?
+    private var pickSession: UUID?
+    private var eventContinuation: AsyncStream<ReceivedEvent>.Continuation?
+    nonisolated let events: AsyncStream<ReceivedEvent>
 
     init() {
-        var cont: AsyncStream<Event>.Continuation!
+        var cont: AsyncStream<ReceivedEvent>.Continuation!
         events = AsyncStream { cont = $0 }
         eventContinuation = cont
     }
@@ -157,20 +165,48 @@ actor WebSocketClient {
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Response, Error>) in
             pending[id] = cont
-            let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
-            let context = NWConnection.ContentContext(identifier: "voly", metadata: [metadata])
-            connection.send(
-                content: data,
-                contentContext: context,
-                isComplete: true,
-                completion: .contentProcessed { [weak self] error in
-                    guard let self else { return }
-                    if let error {
-                        Task { await self.failPending(id: id, with: error) }
+            write(data, on: connection, id: id)
+        }
+    }
+
+    /// Only cosmetic/control commands with no consumer for the reply.
+    /// Enqueue in wire order without waiting for a suspended app's response.
+    /// In particular, exit must not wait behind a still-unanswered enter.
+    func submitOverlay(_ commands: [Command], entry: UUID?) {
+        guard let connection else { return }
+        do {
+            for command in commands {
+                let id = nextID
+                nextID &+= 1
+                let envelope = try Framing.encodeCommand(command, id: id)
+                if case .enterPickMode = command, let entry {
+                    pendingEntry = (id, entry)
+                } else if case .exitPickMode = command {
+                    pendingEntry = nil
+                    pickSession = nil
+                }
+                write(try Framing.encodeEnvelope(envelope), on: connection, id: id, overlay: true)
+            }
+        } catch {
+            // Dropping the session also makes the agent release its overlays.
+            disconnect()
+        }
+    }
+
+    private func write(_ data: Data, on connection: NWConnection, id: UInt64, overlay: Bool = false) {
+        let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
+        let context = NWConnection.ContentContext(identifier: "voly", metadata: [metadata])
+        connection.send(
+            content: data, contentContext: context, isComplete: true,
+            completion: .contentProcessed { [weak self] error in
+                if let error {
+                    Task {
+                        if overlay { await self?.disconnect() }
+                        else { await self?.failPending(id: id, with: error) }
                     }
                 }
-            )
-        }
+            }
+        )
     }
 
     private func failPending(id: UInt64, with error: Error) {
@@ -212,6 +248,12 @@ actor WebSocketClient {
                 log.info("decoded envelope id=\(envelope.id) kind=\(String(describing: envelope.kind), privacy: .public)")
                 switch envelope.kind {
                 case .response, .error:
+                    if let entry = pendingEntry, entry.id == envelope.id {
+                        pendingEntry = nil
+                        if case .pickModeChanged(true)? = try? Framing.decodeResponse(envelope) {
+                            pickSession = entry.session
+                        }
+                    }
                     if let cont = pending.removeValue(forKey: envelope.id) {
                         do {
                             let response = try Framing.decodeResponse(envelope)
@@ -228,7 +270,7 @@ actor WebSocketClient {
                     do {
                         let event = try Framing.decodeEvent(envelope)
                         log.notice("yield event: \(String(describing: event), privacy: .public)")
-                        eventContinuation?.yield(event)
+                        eventContinuation?.yield(ReceivedEvent(event: event, pickSession: pickSession))
                     } catch {
                         log.error("decode event failed: \(String(describing: error), privacy: .public)")
                     }

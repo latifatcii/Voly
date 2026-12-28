@@ -12,6 +12,57 @@ private final class TestHostingView: UIView {}
 
 final class AccessibilitySelectionTests: XCTestCase {
     @MainActor
+    func testExitRestoresEachWindowOnceWithoutChangingOtherWindows() {
+        let registry = ObjectRegistry()
+        let pick = PickEngine(registry: registry, overlay: nil)
+        let enabled = UIWindow(frame: .zero)
+        let disabled = UIWindow(frame: .zero)
+        disabled.isUserInteractionEnabled = false
+        let overlay = UIWindow(frame: .zero)
+        overlay.accessibilityIdentifier = SnapshotBuilder.overlayIdentifier
+        pick.suspendInteraction(in: [enabled, disabled, overlay])
+        pick.suspendInteraction(in: [enabled])
+        XCTAssertFalse(enabled.isUserInteractionEnabled)
+        XCTAssertFalse(disabled.isUserInteractionEnabled)
+        XCTAssertTrue(overlay.isUserInteractionEnabled)
+        pick.exit()
+        XCTAssertTrue(enabled.isUserInteractionEnabled)
+        XCTAssertFalse(disabled.isUserInteractionEnabled)
+        // A queued exit and socket teardown may both reach the same app.
+        // Do not replay the original state over intervening app changes.
+        enabled.isUserInteractionEnabled = false
+        disabled.isUserInteractionEnabled = true
+        pick.exit()
+        XCTAssertFalse(enabled.isUserInteractionEnabled)
+        XCTAssertTrue(disabled.isUserInteractionEnabled)
+    }
+
+    @MainActor
+    func testExitRevokesThePickerSessionAndPreservesTheKeyWindow() {
+        let registry = ObjectRegistry()
+        let overlay = OverlayHost(registry: registry)
+        let pick = PickEngine(registry: registry, overlay: overlay)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let initialKeyWindows = scenes.flatMap(\.windows).filter(\.isKeyWindow)
+        pick.enter()
+        XCTAssertTrue(pick.isRequested)
+        let first = pick.activeSession
+        pick.enter()
+        XCTAssertEqual(first, pick.activeSession)
+        pick.exit()
+        XCTAssertNil(pick.activeSession)
+        XCTAssertFalse(pick.isRequested, "Also cancel entry deferred for a scene in a headless test host")
+        pick.enter()
+        XCTAssertTrue(pick.isRequested)
+        if let first { XCTAssertNotEqual(first, pick.activeSession) }
+        pick.exit()
+        pick.exit()
+        XCTAssertNil(pick.activeSession)
+        XCTAssertFalse(pick.isRequested)
+        XCTAssertTrue(initialKeyWindows.allSatisfy(\.isKeyWindow))
+    }
+
+    @MainActor
     func testSearchLabelNeverIncludesSecureTextOrPrivateChildren() throws {
         let registry = ObjectRegistry()
         let builder = SnapshotBuilder(registry: registry)

@@ -37,7 +37,7 @@ public struct NetworkFilterEngine: Sendable {
             guard result && !timedOut else { return false }
         }
         guard let find else { return true }
-        return !find.hits(event, exchange: exchange, limit: 1).isEmpty
+        return !find.metadataFields(event).isEmpty || !find.hits(event, exchange: exchange, limit: 1).isEmpty
     }
 
     private struct Rule: Sendable {
@@ -122,6 +122,16 @@ public struct NetworkSearchEngine: Sendable {
                                      search: true, wholeWord: search.wholeWord)
     }
 
+    /// Metadata has no text coordinates in a body or URL.
+    public func metadataFields(_ event: JSONValue) -> [NetworkField] {
+        fields.filter { field in
+            guard field == .method || field == .status else { return false }
+            let value = field == .method ? event["method"]?.stringValue : event["status"]?.intValue.map(String.init)
+            guard let value else { return false }
+            return !pattern.ranges(in:value, limit:1).isEmpty
+        }
+    }
+
     public func hits(_ event: JSONValue, exchange: JSONValue?, limit: Int) -> [NetworkHit] {
         guard let id = event["id"]?.intValue, limit > 0, !timedOut else { return [] }
         let row = NetworkRow(event, exchange)
@@ -136,7 +146,7 @@ public struct NetworkSearchEngine: Sendable {
                                        range: range, snippet: snippet, snippetRange: snippetRange))
             }
         }
-        for field in fields {
+        for field in fields where field != .method && field != .status {
             guard hits.count < count, !timedOut, !Task.isCancelled else { break }
             if let pairs = row.pairs(field) {
                 for (index, pair) in pairs.enumerated() {
@@ -208,7 +218,10 @@ private struct NetworkRow {
         case .id: return event["id"]?.doubleValue
         case .requestSize:
             if let size = event["request_bytes"]?.doubleValue, size >= 0 { return size }
-            guard let request, request["omitted"] == nil else { return nil }
+            guard let request else { return nil }
+            if let original = request["original_bytes"]?.doubleValue, original >= 0 { return original }
+            guard request["omitted"] == nil else { return nil }
+            if let retained = request["body_bytes"]?.doubleValue, retained >= 0 { return retained }
             return Double(request["body"]?.stringValue?.utf8.count ?? 0)
         default: return nil
         }

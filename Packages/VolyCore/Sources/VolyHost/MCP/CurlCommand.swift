@@ -22,10 +22,17 @@ enum CurlCommand {
                   let value = headers[name]?.stringValue, value.rangeOfCharacter(from: .controlCharacters) == nil else { throw invalid }
             args.append("--header " + quote(name + (value.isEmpty ? ";" : ": " + value)))
         }
+        var pipe = ""
         if let body = request["body"]?.stringValue {
             guard !body.contains("\0") else { throw invalid }
-            args.append("--data-raw " + quote(body))
+            // A multi-megabyte command argument exceeds execve's argv limit.
+            // The macOS shells provide printf as a builtin. The fixed format
+            // leaves percent signs, leading @ and trailing newlines literal.
+            if body.utf8.count > 64 * 1024 {
+                pipe = "printf '%s' " + quote(body) + " | "
+                args.append("--data-binary @-")
+            } else { args.append("--data-raw " + quote(body)) }
         }
-        return args.joined(separator: " \\\n  ")
+        return pipe + args.joined(separator: " \\\n  ")
     }
 }

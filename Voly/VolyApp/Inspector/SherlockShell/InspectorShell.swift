@@ -224,6 +224,7 @@ struct InspectorShell: View {
     // MARK: status
 
     private var statusText: String {
+        if session.needsDeviceSelection { return "Choose an app" }
         switch session.state.connectionStatus {
         case .disconnected: return "No app connected"
         case .connecting: return "Connecting…"
@@ -233,6 +234,7 @@ struct InspectorShell: View {
     }
 
     private var statusColor: Color {
+        if session.needsDeviceSelection { return VolyTheme.warning }
         switch session.state.connectionStatus {
         case .disconnected: return VolyTheme.faint
         case .connecting: return VolyTheme.warning
@@ -253,6 +255,9 @@ struct InspectorShell: View {
 
     /// Which process the inspector is talking to, and how its agent got there.
     private var statusHelp: String {
+        if session.needsDeviceSelection {
+            return "Voly couldn’t identify the frontmost simulator. Choose its app in Simulators to start picking."
+        }
         guard session.state.connectionStatus == .connected, let agent = session.state.agent else {
             return statusText
         }

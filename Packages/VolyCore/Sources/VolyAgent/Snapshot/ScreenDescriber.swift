@@ -77,7 +77,7 @@ struct ScreenDescriber {
         let visible = request.rootID == nil ? VolyNavigationController.visibleAppView : roots.first
         let traits = visible?.traitCollection ?? scene?.traitCollection ?? UITraitCollection.current
         let bounds = scene?.coordinateSpace.bounds ?? .zero
-        return ScreenDescription(
+        var screen = ScreenDescription(
             appName: Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
                 ?? ProcessInfo.processInfo.processName,
             bundleIdentifier: Bundle.main.bundleIdentifier,
@@ -93,6 +93,73 @@ struct ScreenDescriber {
             viewCount: count,
             isTruncated: remaining <= 0 || reachedAccessibilityLimit
         )
+        if request.includeTraitSummary, let visible {
+            screen.traits = Self.traitSummary(of: visible)
+        }
+        return screen
+    }
+
+    static func traitSummary(of root: UIView) -> ScreenTraitSummary {
+        func style(_ style: UIUserInterfaceStyle) -> String? {
+            switch style {
+            case .dark: "dark"
+            case .light: "light"
+            default: nil
+            }
+        }
+        func direction(_ view: UIView) -> String {
+            view.effectiveUserInterfaceLayoutDirection == .rightToLeft ? "RTL" : "LTR"
+        }
+        let rootDirection = direction(root)
+        let rootStyle = root.traitCollection.userInterfaceStyle
+        var result = ScreenTraitSummary(rootDirection: rootDirection)
+        if let window = root.window {
+            result.windowAppearance = style(window.traitCollection.userInterfaceStyle)
+            result.windowDirection = direction(window)
+            result.windowStyleOverride = style(window.overrideUserInterfaceStyle)
+            if window.traitOverrides.contains(UITraitLayoutDirection.self) {
+                switch window.traitOverrides.layoutDirection {
+                case .leftToRight: result.windowDirectionOverride = "LTR"
+                case .rightToLeft: result.windowDirectionOverride = "RTL"
+                default: break
+                }
+            }
+            result.windowForcesDirection = window.semanticContentAttribute == .forceRightToLeft
+                || window.semanticContentAttribute == .forceLeftToRight
+        }
+        if let declared = (Bundle.main.object(forInfoDictionaryKey: "UIUserInterfaceStyle") as? String)?.lowercased(),
+           ["light", "dark"].contains(declared) { result.declaredStyle = declared }
+        var controller = root.next as? UIViewController
+        while let current = controller {
+            if let value = style(current.overrideUserInterfaceStyle) {
+                result.controllerStyleOverride = value
+                break
+            }
+            controller = current.parent
+        }
+        var remaining = maxViews
+        func visit(_ view: UIView, _ depth: Int) {
+            guard !view.isHidden, view.alpha > 0.01, !view.isVolyOverlay else { return }
+            guard remaining > 0, depth < 80 else { result.truncated = true; return }
+            remaining -= 1
+            if view !== root {
+                if view.bounds.isEmpty { return }
+                if let window = view.window, !view.convert(view.bounds, to: window).intersects(window.bounds) { return }
+                if direction(view) != rootDirection { result.differentDirection += 1 }
+                if view.traitCollection.userInterfaceStyle != rootStyle { result.differentAppearance += 1 }
+            }
+            if view.semanticContentAttribute == .forceLeftToRight { result.forcedLTR += 1 }
+            if view.semanticContentAttribute == .forceRightToLeft { result.forcedRTL += 1 }
+            if !result.hasSwiftUIHost, String(reflecting: type(of: view)).contains("HostingView") {
+                result.hasSwiftUIHost = true
+            }
+            for child in view.subviews {
+                guard remaining > 0 else { result.truncated = true; break }
+                visit(child, depth + 1)
+            }
+        }
+        visit(root, 0)
+        return result
     }
 
     // MARK: - One view

@@ -1,4 +1,4 @@
-#if canImport(UIKit)
+#if canImport(Network)
 import Foundation
 import Network
 import OSLog
@@ -6,7 +6,7 @@ import OSLog
 import VolyProtocol
 #endif
 
-nonisolated(unsafe) private let log = Logger(subsystem: "com.latifatci.VolyAgent", category: "WebSocketServer")
+private let log = Logger(subsystem: "com.latifatci.VolyAgent", category: "WebSocketServer")
 
 /// WebSocket server using Network.framework. Advertises over Bonjour as
 /// `_voly-agent._tcp` and serves at most one client at a time (MVP).
@@ -20,6 +20,14 @@ public actor WebSocketServer {
         public let connectionID: UInt64
     }
 
+    /// Disconnects share the command stream. In particular, replacing a
+    /// connection must release its touch interceptor before the next client's
+    /// handshake, even if the old socket's cancellation callback arrives late.
+    enum ConnectionEvent: Sendable {
+        case message(Incoming)
+        case disconnected(UInt64)
+    }
+
     public enum ServerError: Error {
         case notListening
         case writeFailed(Error)
@@ -31,16 +39,21 @@ public actor WebSocketServer {
     private var connectionID: UInt64 = 0
     private var readyPort: UInt16?
     private var loopbackOnly = false
-    private var continuation: AsyncStream<Incoming>.Continuation?
+    private let continuation: AsyncStream<ConnectionEvent>.Continuation
+    nonisolated let events: AsyncStream<ConnectionEvent>
     public nonisolated let incoming: AsyncStream<Incoming>
     private let serviceName: String
     private let serviceType = ProtocolVersion.bonjourServiceType
 
     public init(serviceName: String) {
         self.serviceName = serviceName
-        var cont: AsyncStream<Incoming>.Continuation!
-        self.incoming = AsyncStream { cont = $0 }
-        self.continuation = cont
+        (events, continuation) = AsyncStream.makeStream()
+        // Keep the SDK's message-only interface lazy. The runtime consumes
+        // events directly, without a second reader or a second message buffer.
+        incoming = AsyncStream(unfolding: { [events] in
+            for await case let .message(message) in events { return message }
+            return nil
+        })
     }
 
     /// - Parameter loopbackOnly: bind to 127.0.0.1 and drop any peer that is
@@ -86,11 +99,11 @@ public actor WebSocketServer {
     }
 
     public func stop() {
-        connection?.cancel()
-        connection = nil
+        dropConnection(connectionID)
         listener?.cancel()
         listener = nil
-        continuation?.finish()
+        readyPort = nil
+        continuation.finish()
     }
 
     /// The port the listener is accepting on, once it is actually ready.
@@ -99,9 +112,15 @@ public actor WebSocketServer {
 
     /// Close the current client, e.g. after a failed authentication.
     public func dropConnection(_ id: UInt64) {
-        guard id == connectionID else { return }
-        connection?.cancel()
-        connection = nil
+        guard id == connectionID, let connection else { return }
+        self.connection = nil
+        connection.cancel()
+        continuation.yield(.disconnected(id))
+    }
+
+    /// A command may still be queued while its predecessor is being handled.
+    func isConnected(_ id: UInt64) -> Bool {
+        id == connectionID && connection != nil
     }
 
     /// Send to the current client. Pass `connectionID` for replies so a
@@ -136,13 +155,14 @@ public actor WebSocketServer {
     }
 
     private func accept(_ connection: NWConnection) {
+        guard listener != nil else { connection.cancel(); return }
         if loopbackOnly, !Self.isLoopback(connection.endpoint) {
             log.error("rejecting non-loopback peer")
             connection.cancel()
             return
         }
         log.info("accepting new connection")
-        self.connection?.cancel()
+        dropConnection(connectionID)
         self.connection = connection
         connectionID &+= 1
         let id = connectionID
@@ -169,40 +189,35 @@ public actor WebSocketServer {
         case .cancelled, .failed:
             // A late callback from a replaced connection must not clear its
             // successor.
-            if id == connectionID { connection = nil }
+            dropConnection(id)
         default: break
         }
     }
 
-    private nonisolated func receiveLoop(on connection: NWConnection, connectionID id: UInt64) {
-        connection.receiveMessage { [weak self] data, _, isComplete, error in
+    private func receiveLoop(on connection: NWConnection, connectionID id: UInt64) {
+        connection.receiveMessage { [weak self] data, context, isComplete, error in
             guard let self else { return }
-            if let error {
-                log.error("receive error: \(String(describing: error), privacy: .public)")
-                connection.cancel()
-                return
-            }
-            if let data, !data.isEmpty {
-                log.info("received \(data.count, privacy: .public) bytes")
-                do {
-                    let envelope = try Framing.decodeEnvelope(data)
-                    log.info("decoded envelope id=\(envelope.id) kind=\(String(describing: envelope.kind), privacy: .public)")
-                    Task { await self.yield(envelope, connectionID: id) }
-                } catch {
-                    log.error("decode error: \(String(describing: error), privacy: .public)")
-                }
-            }
-            if isComplete, data == nil {
-                log.info("peer closed")
-                connection.cancel()
-                return
-            }
-            self.receiveLoop(on: connection, connectionID: id)
+            let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
+                as? NWProtocolWebSocket.Metadata
+            let closed = error != nil || metadata?.opcode == .close || (isComplete && data == nil)
+            Task { await self.received(data, closed: closed, connectionID: id) }
         }
     }
 
-    private func yield(_ envelope: MessageEnvelope, connectionID id: UInt64) {
-        continuation?.yield(Incoming(envelope: envelope, connectionID: id))
+    private func received(_ data: Data?, closed: Bool, connectionID id: UInt64) {
+        guard id == connectionID, let connection else { return }
+        guard !closed else { dropConnection(id); return }
+        if let data, !data.isEmpty {
+            do {
+                let envelope = try Framing.decodeEnvelope(data)
+                continuation.yield(.message(Incoming(envelope: envelope, connectionID: id)))
+            } catch {
+                log.error("decode error: \(String(describing: error), privacy: .public)")
+            }
+        }
+        // Only request the next frame once this one is in the stream. Spawning
+        // independent yield tasks could deliver exit before an earlier enter.
+        receiveLoop(on: connection, connectionID: id)
     }
 }
 #endif
