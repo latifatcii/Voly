@@ -332,6 +332,7 @@ private struct NetworkPattern: Sendable {
     let op: NetworkOperator
     let comparison: NSString.CompareOptions
     let expression: NSRegularExpression?
+    private let boundedScan: Bool
     let search: Bool
     private let exhausted = OSAllocatedUnfairLock(initialState: false)
     var timedOut: Bool { exhausted.withLock { $0 } }
@@ -343,9 +344,18 @@ private struct NetworkPattern: Sendable {
         self.search = search
         comparison = caseSensitive ? [] : .caseInsensitive
         var source: String
+        // Reporting progress can call Swift once per input character. Even a
+        // literal near the end of a large body can exhaust a 35 ms deadline.
+        // Only short, provably linear scans can omit this watchdog.
+        let short = text.utf8.count <= 64
         switch op {
         case .regex, .notRegex:
             try Self.checkPattern(text)
+            // A sequence of literal ASCII characters, dots and simple
+            // character escapes, optionally repeating only the last atom.
+            // A word assertion after a repeat would allow backtracking.
+            boundedScan = short && !(wholeWord && text.hasSuffix("+"))
+                && text.range(of: #"\A(?:[A-Za-z0-9_ ./:-]|\\[dDsSwW])+\+?\z"#, options: .regularExpression) != nil
             source = text
         case .wildcard, .notWildcard:
             let pieces = text.split(separator: "*", omittingEmptySubsequences: false)
@@ -358,14 +368,17 @@ private struct NetworkPattern: Sendable {
                 // Leading and trailing stars don't need to swallow the
                 // surrounding body. Keep the actual match in view.
                 let fragments = literal.filter { !$0.isEmpty }
+                boundedScan = short && fragments.count == 1
                 source = fragments.isEmpty ? "(?s:.+)" : fragments.joined(separator: "(?s:.*?)")
             } else {
+                boundedScan = false
                 var parts = literal.filter { !$0.isEmpty }
                 if text.hasPrefix("*") { parts.insert("", at: 0) }
                 if text.hasSuffix("*") { parts.append("") }
                 source = "\\A" + parts.joined(separator: "(?s:.*)") + "\\z"
             }
         case .contains, .notContains, .startsWith, .endsWith, .equals, .notEquals:
+            boundedScan = short
             guard wholeWord else { expression = nil; return }
             source = NSRegularExpression.escapedPattern(for: text)
         default:
@@ -421,16 +434,18 @@ private struct NetworkPattern: Sendable {
         let full = NSRange(location: 0, length: input.length)
         var result: [NSRange] = []
         if let expression {
+            var options: NSRegularExpression.MatchingOptions = [.reportCompletion]
+            if !boundedScan { options.insert(.reportProgress) }
             let deadline = ContinuousClock.now.advanced(by: .milliseconds(35))
             var progress = 0
-            expression.enumerateMatches(in: value, options: [.reportProgress, .reportCompletion], range: full) { match, flags, stop in
+            expression.enumerateMatches(in: value, options: options, range: full) { match, flags, stop in
                 if flags.contains(.progress) {
                     // ICU may report once per character while scanning a long
                     // literal. Sample after checking the first 32 callbacks.
                     progress += 1
                     if progress > 32 && progress % 16 != 0 { return }
                 }
-                if flags.contains(.internalError) || ContinuousClock.now >= deadline {
+                if flags.contains(.internalError) || (!boundedScan && ContinuousClock.now >= deadline) {
                     exhausted.withLock { $0 = true }
                     stop.pointee = true
                 } else if Task.isCancelled {
@@ -440,7 +455,7 @@ private struct NetworkPattern: Sendable {
                     if result.count == limit { stop.pointee = true }
                 }
             }
-            return timedOut ? [] : result
+            return timedOut || Task.isCancelled ? [] : result
         }
         if op == .equals || op == .notEquals {
             return input.compare(term, options: comparison) == .orderedSame ? [full] : []

@@ -202,6 +202,24 @@ final class NetworkFilterEngineTests: XCTestCase {
         XCTAssertThrowsError(try NetworkSearchEngine(.init(text:"cat",mode:.notContains)))
     }
 
+    func testSimplePatternsReachLastFieldOfFiveMiBJSON() throws {
+        let prefix = #"{"başlık":"İstanbul 🚲","padding":""#
+        let suffix = #"","last":"item-42"}"#
+        let raw = prefix + String(repeating: "x", count: 5 * 1024 * 1024 - prefix.utf8.count - suffix.utf8.count) + suffix
+        let data: JSONValue = ["response":["body":.string(raw)]]
+        let expected = (raw as NSString).range(of: "item-42", options: .backwards)
+        for search in [
+            NetworkSearch(text: "ITEM-42", fields: [.responseBody], wholeWord: true),
+            NetworkSearch(text: #"item-\d+"#, fields: [.responseBody], mode: .regex),
+            NetworkSearch(text: "*item-??*", fields: [.responseBody], mode: .wildcard)
+        ] {
+            let engine = try NetworkSearchEngine(search)
+            let hits = engine.hits(event, exchange: data, limit: 10)
+            XCTAssertFalse(engine.timedOut, search.text)
+            XCTAssertEqual(hits.map(\.range), [expected], search.text)
+        }
+    }
+
     func testSearchCanReachTheEndOfTheCaptureBudget() throws {
         let raw = String(repeating: "x", count: 256 * 1024 - 8) + " item-42"
         let data: JSONValue = ["response":["body":.string(raw)]]
