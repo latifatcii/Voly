@@ -15,7 +15,7 @@ final class MCPPermissionTests: XCTestCase {
     func test_fresh_install_allows_only_inspection() {
         let store = launch(freshSuite())
         XCTAssertEqual(Set(store.modes.keys), [
-            .inspect, .edit, .preferences, .network, .curl, .simulation, .device, .performance, .console, .reports
+            .inspect, .edit, .preferences, .network, .curl, .details, .filters, .simulation, .device, .performance, .console, .reports
         ])
         for permission in MCPPermission.allCases {
             XCTAssertEqual(store.mode(for: permission), permission == .inspect ? .always : .never)

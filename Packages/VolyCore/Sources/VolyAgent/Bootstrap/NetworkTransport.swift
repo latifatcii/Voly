@@ -29,8 +29,18 @@ enum NetworkTransport {
             _ = swap(URLSessionTask.self, #selector(URLSessionTask.suspend), #selector(URLSessionTask.voly_suspend))
         }
         _ = swap(URLProtocol.self, #selector(getter: URLProtocol.request), #selector(URLProtocol.voly_request))
+        _ = swap(URLSession.self, NSSelectorFromString("dataTaskWithURL:"), #selector(URLSession.voly_delegateURL))
+        _ = swap(URLSession.self, NSSelectorFromString("dataTaskWithRequest:"), #selector(URLSession.voly_delegateRequest))
         _ = swap(URLSession.self, NSSelectorFromString("dataTaskWithURL:completionHandler:"), #selector(URLSession.voly_dataURL))
         _ = swap(URLSession.self, NSSelectorFromString("dataTaskWithRequest:completionHandler:"), #selector(URLSession.voly_dataRequest))
+        // Swift's async URLSession adapters can use delegate-bearing task
+        // factories directly instead of calling the public callback factories.
+        // These selectors are optional simulator implementation details.
+        // Only exchange an exact ABI match; otherwise task KVO still works.
+        _ = swap(URLSession.self, NSSelectorFromString("_dataTaskWithURL:delegate:completionHandler:"),
+                 #selector(URLSession.voly_asyncDataURL))
+        _ = swap(URLSession.self, NSSelectorFromString("_dataTaskWithRequest:delegate:completionHandler:"),
+                 #selector(URLSession.voly_asyncDataRequest))
         return true
     }
 
@@ -51,6 +61,7 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
     private let lock = NSLock()
     private var completed = false
     private var forwarded = false
+    private var delegateID: ObjectIdentifier?
     private var applied = false
     private var delayedResumePending = false
     private var delayedResumeSuspended = false
@@ -125,6 +136,12 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
             // CFNetwork may announce completion before it delivers the data.
             // In that case the callback owns the final result and JSON shape.
             completion.item = item
+        } else if let item, let ticket = item.start.ticket,
+                  NetworkInspector.shared.acceptsDelegateData(ticket),
+                  let delegate = DelegateDelivery.observe(task) {
+            // Delegate callbacks can be queued behind KVO's .completed.
+            // The final delegate callback owns completion in this case.
+            item.lock.withLock { item.delegateID = ObjectIdentifier(delegate) }
         } else if let item {
             // The KVO change dictionary can omit newValue even when the task
             // reached .completed (notably async/await). Read the property.
@@ -166,7 +183,7 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
     func claim(_ request: URLRequest) -> Bool {
         lock.withLock {
             guard !completed else { return false }
-            if stub == nil { stub = NetworkInspector.shared.claimStub(request) }
+            if stub == nil { stub = NetworkInspector.shared.claimStub(request, original: source?.originalRequest) }
             return stub != nil
         }
     }
@@ -176,6 +193,10 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
             guard !completed else { return nil }
             return stub
         }
+    }
+
+    func ownsDelegate(_ receiver: AnyObject) -> Bool {
+        lock.withLock { !completed && delegateID == ObjectIdentifier(receiver) }
     }
 
     func delivered() { lock.withLock { applied = true } }
@@ -198,7 +219,9 @@ private final class VolyTaskObservation: NSObject, @unchecked Sendable {
             ? NetworkInspector.shape(data ?? appliedStub?.data, mime: http?.mimeType) : nil
         NetworkInspector.shared.finish(start, status: http?.statusCode ?? 0,
                                        bytes: max(task?.countOfBytesReceived ?? 0, Int64(data?.count ?? 0)),
-                                       error: code, shape: schema, ruleID: confirmed ? appliedStub?.id : nil)
+                                       error: code, shape: schema, ruleID: confirmed ? appliedStub?.id : nil,
+                                       ruleInstance: appliedStub?.instance, response: http,
+                                       data: data ?? (confirmed ? appliedStub?.data : nil))
     }
 }
 
@@ -259,7 +282,86 @@ private final class DataCompletion: @unchecked Sendable {
     }
 }
 
+/// Capture app delegate data without replacing the delegate, changing its
+/// optional methods, consuming streams or starting another request. A weak
+/// link is needed because task.delegate is nil for a session-level delegate.
+/// Only install on a concrete app class that implements *both* callbacks.
+/// Unsupported proxies and system classes retain ordinary KVO observation.
+private final class DelegateDelivery {
+    private weak var delegate: AnyObject?
+    private init(_ delegate: AnyObject) { self.delegate = delegate }
+    nonisolated(unsafe) private static var key: UInt8 = 0
+    private static let installed = OSAllocatedUnfairLock(initialState: Set<ObjectIdentifier>())
+
+    static func remember(_ task: URLSessionDataTask, session: URLSession) -> URLSessionDataTask {
+        if let delegate = session.delegate {
+            objc_setAssociatedObject(task, &key, DelegateDelivery(delegate), .OBJC_ASSOCIATION_RETAIN)
+        }
+        return task
+    }
+
+    static func observe(_ task: URLSessionTask) -> AnyObject? {
+        guard task is URLSessionDataTask else { return nil }
+        let link = objc_getAssociatedObject(task, &key) as? DelegateDelivery
+        guard let delegate = task.delegate ?? link?.delegate as? URLSessionTaskDelegate,
+              delegate is URLSessionDataDelegate, let type = object_getClass(delegate),
+              let image = class_getImageName(type).map({ String(cString: $0) }),
+              !image.contains("/System/Library/"), !image.contains("/usr/lib/") else { return nil }
+        let ready = installed.withLock { classes in
+            let id = ObjectIdentifier(type)
+            if classes.contains(id) { return true }
+            guard install(type) else { return false }
+            classes.insert(id)
+            return true
+        }
+        return ready ? delegate : nil
+    }
+
+    private static func install(_ type: AnyClass) -> Bool {
+        let received = NSSelectorFromString("URLSession:dataTask:didReceiveData:")
+        let completed = NSSelectorFromString("URLSession:task:didCompleteWithError:")
+        guard let receiveMethod = class_getInstanceMethod(type, received),
+              let completeMethod = class_getInstanceMethod(type, completed),
+              let receiveABI = method_getTypeEncoding(receiveMethod),
+              let completeABI = method_getTypeEncoding(completeMethod),
+              strcmp(receiveABI, "v40@0:8@16@24@32") == 0, strcmp(completeABI, receiveABI) == 0 else { return false }
+        typealias Receive = @convention(c) (AnyObject, Selector, URLSession, URLSessionDataTask, NSData) -> Void
+        typealias Complete = @convention(c) (AnyObject, Selector, URLSession, URLSessionTask, NSError?) -> Void
+        let originalReceive = unsafeBitCast(method_getImplementation(receiveMethod), to: Receive.self)
+        let originalComplete = unsafeBitCast(method_getImplementation(completeMethod), to: Complete.self)
+        // class_replaceMethod installs a local override for inherited methods.
+        // The identity guard prevents double-counting a call to super.
+        let onData: @convention(block) (AnyObject, URLSession, URLSessionDataTask, NSData) -> Void = {
+            receiver, session, task, bytes in
+            if object_getClass(receiver) === type, let item = VolyTaskObservation.existing(task),
+               item.ownsDelegate(receiver), let ticket = item.start.ticket {
+                NetworkInspector.shared.receive(bytes, response: task.response as? HTTPURLResponse, ticket: ticket)
+            }
+            originalReceive(receiver, received, session, task, bytes)
+        }
+        let onComplete: @convention(block) (AnyObject, URLSession, URLSessionTask, NSError?) -> Void = {
+            receiver, session, task, error in
+            if object_getClass(receiver) === type, let item = VolyTaskObservation.existing(task),
+               item.ownsDelegate(receiver) {
+                item.complete(task, error: error)
+            }
+            originalComplete(receiver, completed, session, task, error)
+        }
+        class_replaceMethod(type, received, imp_implementationWithBlock(onData), receiveABI)
+        class_replaceMethod(type, completed, imp_implementationWithBlock(onComplete), completeABI)
+        return true
+    }
+}
+
 private extension URLSession {
+    @objc dynamic func voly_delegateURL(_ url: NSURL?) -> URLSessionDataTask {
+        DelegateDelivery.remember(voly_delegateURL(url), session: self)
+    }
+
+    @objc dynamic func voly_delegateRequest(_ request: NSURLRequest?) -> URLSessionDataTask {
+        DelegateDelivery.remember(voly_delegateRequest(request), session: self)
+    }
+
     @objc dynamic func voly_dataURL(_ url: NSURL?, completionHandler: TaskCallback?) -> URLSessionDataTask {
         guard let completionHandler else { return voly_dataURL(url, completionHandler: nil) }
         let box = DataCompletion(completionHandler)
@@ -272,6 +374,24 @@ private extension URLSession {
         guard let completionHandler else { return voly_dataRequest(request, completionHandler: nil) }
         let box = DataCompletion(completionHandler)
         let task = voly_dataRequest(request, completionHandler: box.result)
+        box.task = task
+        return task
+    }
+
+    @objc dynamic func voly_asyncDataURL(_ url: NSURL?, delegate: AnyObject?,
+                                         completionHandler: TaskCallback?) -> URLSessionDataTask {
+        guard let completionHandler else { return voly_asyncDataURL(url, delegate: delegate, completionHandler: nil) }
+        let box = DataCompletion(completionHandler)
+        let task = voly_asyncDataURL(url, delegate: delegate, completionHandler: box.result)
+        box.task = task
+        return task
+    }
+
+    @objc dynamic func voly_asyncDataRequest(_ request: NSURLRequest?, delegate: AnyObject?,
+                                             completionHandler: TaskCallback?) -> URLSessionDataTask {
+        guard let completionHandler else { return voly_asyncDataRequest(request, delegate: delegate, completionHandler: nil) }
+        let box = DataCompletion(completionHandler)
+        let task = voly_asyncDataRequest(request, delegate: delegate, completionHandler: box.result)
         box.task = task
         return task
     }
@@ -300,9 +420,9 @@ private final class VolyResponseProtocol: URLProtocol, @unchecked Sendable {
         }
         if stub.delay == 0 { deliver(stub) }
         else {
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(stub.delay)) { [weak self] in
-                self?.deliver(stub)
-            }
+            let delivery = DispatchWorkItem { [weak self] in self?.deliver(stub) }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(stub.delay),
+                                                                execute: delivery)
         }
     }
 
@@ -314,11 +434,15 @@ private final class VolyResponseProtocol: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didFailWithError: URLError(failure))
                 return
             }
+            var headers = stub.headers
+            for (name, value) in ["Content-Type": "application/json", "Cache-Control": "no-store"]
+                where !headers.keys.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                headers[name] = value
+            }
+            headers["Content-Length"] = String(stub.data.count)
             guard let url = request.url,
                   let response = HTTPURLResponse(url: url, statusCode: stub.status, httpVersion: "HTTP/1.1",
-                                                 headerFields: ["Content-Type": "application/json",
-                                                                "Content-Length": String(stub.data.count),
-                                                                "Cache-Control": "no-store"]) else {
+                                                 headerFields: headers) else {
                 client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
                 return
             }

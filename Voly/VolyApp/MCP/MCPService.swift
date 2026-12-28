@@ -137,6 +137,8 @@ final class MCPSessionBridge: MCPInspecting {
     var showsPreferenceValues: Bool { get async { allows(.preferences) } }
     var allowsDeviceControls: Bool { get async { allows(.device) } }
     var allowsNetworkRead: Bool { get async { allows(.network) } }
+    var networkFilterLibrary: NetworkFilterLibrary? { get async { allows(.filters) ? .shared : nil } }
+    var allowsNetworkDetails: Bool { get async { allows(.details) } }
     var allowsRequestExport: Bool { get async { allows(.curl) } }
     var allowsNetworkChanges: Bool { get async { allows(.simulation) } }
     var allowsConsole: Bool { get async { allows(.console) } }

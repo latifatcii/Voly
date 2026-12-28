@@ -101,6 +101,9 @@ public protocol MCPInspecting: Sendable {
     var allowsNetworkChanges: Bool { get async }
     var allowsNetworkRead: Bool { get async }
     var allowsRequestExport: Bool { get async }
+    var networkFilterLibrary: NetworkFilterLibrary? { get async }
+    var allowsNetworkDetails: Bool { get async }
+    func confirmNetworkRepeat(_ preview: String, for app: MCPApp) async throws
     var allowsDeviceControls: Bool { get async }
     var temporaryWriteTarget: String? { get async }
     var showsPreferenceValues: Bool { get async }
@@ -153,6 +156,11 @@ public extension MCPInspecting {
     var allowsNetworkChanges: Bool { get async { false } }
     var allowsNetworkRead: Bool { get async { false } }
     var allowsRequestExport: Bool { get async { false } }
+    var networkFilterLibrary: NetworkFilterLibrary? { get async { nil } }
+    var allowsNetworkDetails: Bool { get async { false } }
+    func confirmNetworkRepeat(_ preview: String, for app: MCPApp) async throws {
+        throw InspectorError.unavailable("Repeating a request needs local approval in Voly.")
+    }
     var allowsDeviceControls: Bool { get async { false } }
     func chooseSourcePatch(_ choices: [LiveSourcePatch]) async throws -> Int {
         throw InspectorError.unavailable("Choose a source file in Voly.app before reviewing the change.")

@@ -74,6 +74,7 @@ final class DebugOkHttp implements InvocationHandler {
         DebugNetwork.Call call = null;
         try {
             call = DebugNetwork.begin((String) method.invoke(req), (URL) toUrl.invoke(url.invoke(req)), true, req);
+            if (call != null && call.record) describeRequest(call, req);
         } catch (Exception ignored) { /* Observer failure must not suppress a real request. */ }
 
         Object result;
@@ -124,12 +125,76 @@ final class DebugOkHttp implements InvocationHandler {
             try {
                 status = (int) code.invoke(result);
                 Object content = body.invoke(result);
-                if (content != null) size = (long) contentLength.invoke(content);
-                if (size > 0 && size <= 16384 && DebugNetwork.shouldInspect(call)) shape = inspect(result, content);
+                if (call.record) {
+                    call.httpVersion = httpVersion(Reflect.call(result, "protocol"));
+                    call.responseKind = DebugNetwork.mediaKind(headerValue(result, "Content-Type"));
+                    if (builtInResponse(content)) {
+                        size = (long) contentLength.invoke(content);
+                        if (call.responseKind == null) call.responseKind = bodyKind(content);
+                        if (size > 0 && size <= 16384 && DebugNetwork.shouldInspect(call)) shape = inspect(result, content);
+                    }
+                }
             } catch (Exception | StackOverflowError ignored) { /* Skip malformed/deeply nested JSON. */ }
+            if (call.details) {
+                DebugResponseCapture capture = DebugNetwork.responseCapture(call.ticket);
+                if (capture != null) result = capture.observe(call.ticket, call.host, result, status, loader);
+            }
             DebugNetwork.complete(call, status, size, null, shape, delivered);
         }
         return result;
+    }
+
+    private static String headerValue(Object message, String field) {
+        return (String) Reflect.call(message, "header", new Class<?>[]{String.class}, field);
+    }
+
+    private static String bodyKind(Object body) {
+        Object type = Reflect.call(body, "contentType");
+        return type == null ? null : DebugNetwork.mediaKind(type.toString());
+    }
+
+    static boolean builtInResponse(Object body) {
+        if (body == null) return false;
+        String type = body.getClass().getName();
+        return type.equals("okhttp3.internal.http.RealResponseBody")
+            || type.equals("okhttp3.ResponseBody$Companion$asResponseBody$1");
+    }
+
+    private static void describeRequest(DebugNetwork.Call call, Object request) throws ReflectiveOperationException {
+        call.requestKind = DebugNetwork.mediaKind(headerValue(request, "Content-Type"));
+        Object body = request.getClass().getMethod("body").invoke(request);
+        if (body == null) {
+            String length = headerValue(request, "Content-Length");
+            if (headerValue(request, "Transfer-Encoding") == null && (length == null || "0".equals(length.trim())))
+                call.requestBytes = 0;
+            return;
+        }
+        // Multipart and form contentLength() can traverse and encode parts. Only
+        // use fixed, inline lengths. Never call a custom body or read its data.
+        String type = body.getClass().getName();
+        if (!type.equals("okhttp3.MultipartBody") && !DebugRequestExport.Sanitizer.inMemory(body)) return;
+        String kind = bodyKind(body);
+        if (kind != null) call.requestKind = kind;
+        if (type.equals("okhttp3.RequestBody$Companion$toRequestBody$2")) {
+            Object count = Reflect.field(body, "$byteCount");
+            if (count instanceof Integer) call.requestBytes = (int) count;
+        } else if (type.equals("okhttp3.RequestBody$Companion$toRequestBody$1")) {
+            Object bytes = Reflect.field(body, "$this_toRequestBody");
+            if (bytes != null && bytes.getClass().getName().equals("okio.ByteString")) {
+                Object count = Reflect.call(bytes, "size");
+                if (count instanceof Integer) call.requestBytes = (int) count;
+            }
+        }
+    }
+
+    private static String httpVersion(Object protocol) {
+        if (!(protocol instanceof Enum<?>)) return null;
+        switch (((Enum<?>) protocol).name()) {
+            case "HTTP_1_0": case "HTTP_1_1": return "h1";
+            case "HTTP_2": case "H2_PRIOR_KNOWLEDGE": return "h2";
+            case "HTTP_3": return "h3";
+            default: return null;
+        }
     }
 
     private Object simulated(Object req, DebugNetwork.Mock rule) throws ReflectiveOperationException {
@@ -143,12 +208,16 @@ final class DebugOkHttp implements InvocationHandler {
         builderType.getMethod("code", int.class).invoke(builder, rule.status);
         builderType.getMethod("message", String.class).invoke(builder, "Voly test");
         String mime = "application/json; charset=utf-8";
+        for (java.util.Map.Entry<String, String> pair : rule.headers.entrySet())
+            if (pair.getKey().equalsIgnoreCase("Content-Type")) mime = pair.getValue();
         byte[] bytes = rule.method.equals("HEAD") || rule.status == 204 || rule.status == 205 || rule.status == 304
             ? new byte[0] : rule.body;
         Object type = media.getMethod("parse", String.class).invoke(null, mime);
         Object rb = content.getMethod("create", media, byte[].class).invoke(null, type, bytes);
         builderType.getMethod("body", content).invoke(builder, rb);
         Method header = builderType.getMethod("header", String.class, String.class);
+        for (java.util.Map.Entry<String, String> pair : rule.headers.entrySet())
+            header.invoke(builder, pair.getKey(), pair.getValue());
         header.invoke(builder, "Content-Type", mime);
         header.invoke(builder, "Content-Length", Integer.toString(bytes.length));
         return builderType.getMethod("build").invoke(builder);
@@ -178,6 +247,7 @@ final class DebugOkHttp implements InvocationHandler {
             Iterator<String> names = raw.keys();
             for (int i = 0; names.hasNext() && i < 32; i++) {
                 String key = names.next();
+                if (DebugRequestExport.sensitiveField(key, "")) continue;
                 String label = key.matches("[a-zA-Z_]{1,24}") ? key : "field_" + i;
                 Json.put(shape, label, schema(raw.opt(key), depth + 1));
             }

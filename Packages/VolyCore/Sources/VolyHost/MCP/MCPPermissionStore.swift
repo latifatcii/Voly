@@ -4,9 +4,9 @@ import Observation
 /// Raw values are stable MCP identifiers, independent of the displayed labels.
 public enum MCPPermission: String, CaseIterable, Sendable {
     case inspect, edit, preferences
-    case network, curl, simulation, device, console, performance, reports
+    case network, curl, details, filters, simulation, device, console, performance, reports
 
-    public static let diagnostics: [Self] = [.network, .curl, .simulation, .device, .console, .performance, .reports]
+    public static let diagnostics: [Self] = [.network, .curl, .details, .filters, .simulation, .device, .console, .performance, .reports]
 
     public var title: String {
         switch self {
@@ -15,6 +15,8 @@ public enum MCPPermission: String, CaseIterable, Sendable {
         case .preferences: "Allow Preference Values"
         case .network: "Network summaries"
         case .curl: "cURL request export"
+        case .filters: "Saved network filters"
+        case .details: "HTTP request & response details"
         case .simulation: "Network simulation"
         case .device: "Simulator controls"
         case .console: "App console"
@@ -30,6 +32,8 @@ public enum MCPPermission: String, CaseIterable, Sendable {
         case .preferences: "Include preference values in results. These may contain private information."
         case .network: "Read HTTP summaries and response structure for the selected app."
         case .curl: "Export request details from a short-lived capture. Requires network summaries. Starting a capture also requires editing access."
+        case .filters: "List and use named network filters. Saved terms may contain private data. Editing requires full access."
+        case .details: "Inspect short-lived, filtered HTTP headers and bodies for a chosen host. These can include personal data. Requires network summaries."
         case .simulation: "Control network recording, mocks and delays. Requires network summaries and editing access."
         case .device: "Control simulators and emulators. Actions like recording and changing location also require editing access."
         case .console: "Read recent logs for the selected app. Logs may contain private information."

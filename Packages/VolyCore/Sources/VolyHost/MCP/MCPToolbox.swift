@@ -54,7 +54,7 @@ public struct MCPToolbox: MCPToolProviding {
                 icon → AI Agents → Allow Agents to Inspect Apps.
                 """)
         case .readOnly where tool.changesApp:
-            if !["relaunch_app", "apply_source_change", "capture_launch", "curl_capture", "device_control", "run_scenario", "mock_set", "mock_clear", "throttle"].contains(name), let allowed = await inspector.temporaryWriteTarget,
+            if !["relaunch_app", "apply_source_change", "capture_launch", "curl_capture", "network_capture", "network_repeat", "network_save_filter", "trace_mark", "device_control", "run_scenario", "mock_set", "mock_clear", "throttle"].contains(name), let allowed = await inspector.temporaryWriteTarget,
                let target = try? await targetApp(Arguments(arguments)), target.id == allowed,
                var fields = arguments.objectValue {
                 fields["app"] = .string(allowed)
@@ -720,7 +720,7 @@ public struct MCPToolbox: MCPToolProviding {
 
     func diagnosticPermissions() async -> JSONValue {
         [
-            "network": .bool(await inspector.allowsNetworkRead), "curl": .bool(await inspector.allowsRequestExport), "simulation": .bool(await inspector.allowsNetworkChanges),
+            "network": .bool(await inspector.allowsNetworkRead), "curl": .bool(await inspector.allowsRequestExport), "details": .bool(await inspector.allowsNetworkDetails), "filters": .bool(await inspector.networkFilterLibrary != nil), "simulation": .bool(await inspector.allowsNetworkChanges),
             "device": .bool(await inspector.allowsDeviceControls), "performance": .bool(await inspector.allowsPerformance),
             "console": .bool(await inspector.allowsConsole), "reports": .bool(await inspector.allowsReports)
         ]

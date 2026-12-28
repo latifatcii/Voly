@@ -20,11 +20,11 @@ IOS = "local.voly.EarlyNetwork"
 ANDROID = "dev.voly.netfixture"
 
 
-def call(name, app=None, **args):
+def call(tool, app=None, **args):
     if app:
         args["app"] = app
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-               "params": {"name": name, "arguments": args}}
+               "params": {"name": tool, "arguments": args}}
     proc = subprocess.run([os.environ["VOLY"], "--mcp"], input=json.dumps(request) + "\n",
                           capture_output=True, text=True, timeout=60, check=True,
                           env=dict(os.environ, VOLY_MCP_NO_LAUNCH="1"))
@@ -33,7 +33,7 @@ def call(name, app=None, **args):
         raise RuntimeError(str(response["error"])[:300])
     result = response["result"]
     if result.get("isError"):
-        raise RuntimeError(name + " " + result["content"][0]["text"][:240])
+        raise RuntimeError(tool + " " + result["content"][0]["text"][:240])
     return result
 
 
@@ -88,7 +88,7 @@ def inspect(app):
         assert sorted(e["path"] for e in initial["events"]) == sorted(["/early", "/launch", "/temporary", "/async", "/ready"])
         print("  attached and verified startup on a previously uninstrumented simulator app", flush=True)
     status = call("diagnostics_status")["structuredContent"]
-    assert status["tools"] >= 53 and status["calls"][0]["name"] == "diagnostics_status"
+    assert status["tools"] >= 63 and status["calls"][0]["name"] == "diagnostics_status"
     print("  live MCP tools", status["tools"], flush=True)
     state = call("get_app_state", app)["structuredContent"]
     assert all(state["permissions"].values()) and state["simulator"]
@@ -176,6 +176,18 @@ def inspect(app):
     else:
         assert paths.count("/startup") == 1 and paths.count("/platform/startup") == 1
         assert paths.count("/burst") == 16 and paths.count("/platform/burst") == 16
+    assert not trace.get("details_enabled")
+    scope = {"types":["json"], "methods":["GET"]}
+    if app == ANDROID:
+        scope["rules"] = [{"field":"httpVersion", "op":"equals", "value":"h1"}]
+    summaries = call("trace_read", app, filter=scope)["structuredContent"]["events"]
+    assert summaries and all(row.get("response_kind") == "json" for row in summaries)
+    if app == ANDROID:
+        assert all(row.get("http_version") == "h1" for row in summaries)
+    path = "/early" if app == IOS else "/startup"
+    hit = call("network_search", app, fields=["url"], text=path)["structuredContent"]
+    assert hit["count"] > 0 and hit["matches"][0]["hits"][0]["field"] == "url"
+    print("  metadata filters and masked URL search OK", flush=True)
     print("  startup OK", len(paths), "events", flush=True)
     call("trace_pause", app, paused=True)
     assert call("trace_read", app)["structuredContent"]["paused"]
@@ -183,17 +195,43 @@ def inspect(app):
     call("trace_clear", app)
     if app == ANDROID:
         try:
+            call("network_capture", app, host="127.0.0.1", enabled=True, ttl_seconds=60)
             call("mock_set", app, method="GET", host="127.0.0.1", path="/orders",
-                 status=429, delay_ms=100, body='{"message":"in-memory test"}', once=True)
+                 query_params={"test": "fixture-query"}, request_headers={"x-test": "fixture-header"},
+                 operation_name="FixtureOp", response_headers={"X-Fixture": "fixture-debug"},
+                 status=429, delay_ms=100, body='{"message":"fixture-mock"}', once=True)
             hit = call("wait_for_request", app, query="mocked:true status:429", timeout_ms=10000)
             row = hit["structuredContent"]["events"][0]
-            assert row["duration_ms"] >= 95 and row["shape"] and "in-memory test" not in str(row)
+            assert row["duration_ms"] >= 95 and row["shape"] and "fixture-mock" not in str(row)
+            def exchange(event_id):
+                for _ in range(30):
+                    data = call("network_details", app, id=event_id)["structuredContent"]
+                    if not data["response"].get("pending"):
+                        return data
+                    time.sleep(0.1)
+                raise AssertionError("App did not consume the response")
+            mock = exchange(row["id"])
+            assert mock["request"]["operation_name"] == "FixtureOp"
+            assert mock["response"]["headers"]["X-Fixture"] == "fixture-debug"
+            assert "fixture-mock" in mock["response"]["body"]
+            next_page = call("wait_for_request", app, after=row["id"],
+                             query="path:/orders -path:/platform status:200", timeout_ms=10000)
+            real = exchange(next_page["structuredContent"]["events"][0]["id"])
+            assert "fixture-secret" not in str(real) and "fixture-value" in real["response"]["body"]
+            assert real["response"]["redacted"] and "Set-Cookie" not in real["response"]["headers"]
+            criteria = {"statuses":[2], "find":{"text":"fixture-v?lue","mode":"wildcard","fields":["responseBody"]}}
+            real_id = next_page["structuredContent"]["events"][0]["id"]
+            assert real_id in [e["id"] for e in call("trace_read", app, filter=criteria)["structuredContent"]["events"]]
+            hits = call("network_search", app, filter=criteria, fields=["responseBody"], text="fixture-value")["structuredContent"]
+            assert any(group["id"] == real_id and group["hits"][0]["length"] == 13 for group in hits["matches"])
+            print("  scoped search, HTTP headers, GraphQL, mock and real response bodies and filtering OK", flush=True)
             call("response_contract", app, action="save", id=row["id"])
             result = call("response_contract", app, action="compare", id=row["id"])
             assert result["structuredContent"]["matches"]
             print("  HTTP 429, delay, wait, schema and contract OK", flush=True)
         finally:
             call("mock_clear", app)
+            call("network_capture", app, enabled=False)
             call("trace_pause", app, paused=False, inspect_json=False)
         after = call("trace_read", app)["structuredContent"]
         assert not any("shape" in e for e in after["events"])

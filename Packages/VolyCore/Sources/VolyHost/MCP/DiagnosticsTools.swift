@@ -4,13 +4,17 @@ import VolyProtocol
 
 extension MCPToolbox {
     static let diagnosticsTools: [MCPTool] = {
-        let rule = [("method",string("HTTP method")), ("host",string("Exact test host without scheme")),
+        let rule: [(String, JSONValue)] = [("method",string("HTTP method")), ("host",string("Exact test host without scheme")),
                     ("path",string("Exact path beginning with /")), ("status",integer("HTTP status 200–599")),
+                    ("query_params",fieldMap("Require all decoded query pairs. More specific rules take priority.")),
+                    ("request_headers",fieldMap("Require all named request headers with exact values. No credentials.")),
+                    ("operation_name",string("Exact GraphQL operationName from a GET query or a supported small JSON body")),
+                    ("response_headers",fieldMap("Safe synthetic HTTP headers. Credential and transport headers are not accepted.")),
                     ("body",string("Synthetic JSON response (max 32 KiB)")), ("timeout",boolean("Simulate a timeout")),
                     ("delay_ms",integer("Extra delay in milliseconds")), ("once",boolean("Use once, default true")),
                     ("ttl_seconds",integer("Expires after 1–300 seconds"))]
         let trace = [app, ("after", integer("Exclusive process event cursor")), ("limit",integer("1–200 events")),
-                     ("query",string("Space-separated route text, host:, method:, status:>=400, slow:>300ms or mocked:true"))]
+                     ("query",string("Space-separated route text, host:, method:, status:>=400, slow:>300ms bytes:>10kb, id:, failed:true, path:, marked:true or mocked:true. Prefix a token with - to exclude"))] + filterInputs
         let target = ["method","host","path","status"]
         return [
             MCPTool(name:"diagnostics_status", title:"Check agent connection and access", description:"Verify the live host, read effective diagnostic grants, configured permission modes, tool count and up to 50 tool names and timestamps. No arguments are logged.", inputSchema:schema([])),
@@ -23,8 +27,8 @@ extension MCPToolbox {
             MCPTool(name:"export_curl", title:"Copy an HTTP request as cURL", description:"Return a shell-quoted command without executing it. Sensitive fields are filtered. Other data may be private. Review before use. Requires cURL request export and network summaries.", inputSchema:schema([app,("id",integer("Event number listed in curl_ids"))],required:["id"])),
             MCPTool(name:"trace_clear", title:"Clear recorded requests", description:"Remove buffered network events.", inputSchema:schema([app]), changesApp:true),
             MCPTool(name:"capture_launch", title:"Relaunch with startup capture", description:"Restart an app and verify startup capture. Choose app, or for a running iOS app without an agent supply both bundle_id and simulator from list_apps. Refresh list_apps for the new process.",inputSchema:schema([app,("bundle_id",string("Running iOS bundle without an agent")),("simulator",string("Exact simulator UDID for bundle_id"))]),changesApp:true),
-            MCPTool(name:"mock_set", title:"Simulate an HTTP response", description:"Set one short-lived exact test route. Requires network simulation permission.",inputSchema:schema([app] + rule,required:target),changesApp:true),
-            MCPTool(name:"mock_clear", title:"Remove response rule", description:"Remove this app’s mock.",inputSchema:schema([app]),changesApp:true),
+            MCPTool(name:"mock_set", title:"Simulate an HTTP response", description:"Set one of up to 20 simultaneous routes. Identical matchers replace earlier rules. Requires network simulation permission.",inputSchema:schema([app] + rule,required:target),changesApp:true),
+            MCPTool(name:"mock_clear", title:"Remove response rule", description:"Remove a single mock by rule_id, or all when omitted.",inputSchema:schema([app,("rule_id",string("One rule ID from trace_read.mocks"))]),changesApp:true),
             MCPTool(name:"throttle",title:"Simulate latency or offline",description:"Delay supported app requests or simulate offline. Zero delay and offline=false restore normal behavior.",inputSchema:schema([app,("delay_ms",integer("0–10000")),("offline",boolean("Simulate offline")),("ttl_seconds",integer("1–300"))]),changesApp:true),
             MCPTool(name:"response_contract",title:"Check a JSON contract",description:"Save, compare or forget a response schema in session memory using a visible event ID.",inputSchema:schema([app,("id",integer("Event ID")),("action",string("Operation",options:["save","compare","remove"]))],required:["id","action"]),changesApp:true),
             MCPTool(name:"run_scenario",title:"Verify a simulated failure",description:"Install a one-shot response, optionally open a deep link, require an actual hit, wait for an element and verify saved checks. Cleans up on exit.",inputSchema:schema([app]+rule+[("url",string("Optional test deep link")),("accessibility_id",string("Expected visible stable identifier")),("expected_text",string("Require this text in the visible target after the response")),("config",["type":"object"]),("timeout_ms",integer("250–30000"))],required:target+["accessibility_id"]),changesApp:true),
@@ -32,10 +36,11 @@ extension MCPToolbox {
             MCPTool(name:"app_console",title:"Inspect recent console output",description:"Selected process only. Sensitive lines filtered, max 100 lines. Requires separate console permission.",inputSchema:schema([app,("filter",string("Local text filter"))])),
             MCPTool(name:"create_issue_report",title:"Build a local issue report",description:"Standalone HTML with masked pixels, device information, checks and optional notes. Review before sharing.",inputSchema:schema([app,("config",["type":"object"]),("steps",string("Reproduction notes")),("mask_ids",["type":"array","items":["type":"integer"]]),("snapshot",string("Optional baseline id"))])),
             MCPTool(name:"design_diff",title:"Compare a reference PNG",description:"Compare the app image with a same-aspect reference. Returns changed pixels and a difference image.",inputSchema:schema([app,("png",string("Base64 reference PNG up to 4 MiB")),("tolerance",integer("0–255 per channel")),("skip_top",integer("Top percent to exclude")),("skip_bottom",integer("Bottom percent to exclude")),("include_capture",boolean("Also include unmasked app image"))],required:["png"]))
-        ]
+        ] + exchangeTools + filterTools
     }()
 
     func diagnostics(_ name: String, _ args: Arguments) async throws -> MCPToolResult {
+        if Self.filterTools.contains(where: { $0.name == name }) { return try await filterTool(name, args) }
         if name == "diagnostics_status" {
             let permissions = await diagnosticPermissions()
             let modes = await configuredPermissionModes()
@@ -98,6 +103,9 @@ extension MCPToolbox {
         default: break
         }
         guard await inspector.allowsNetworkRead else { throw ToolError("Enable Network summaries in AI Agents → Diagnostics.") }
+        if Self.exchangeTools.contains(where: { $0.name == name }) {
+            return try await exchangeTool(name, args, app)
+        }
         if name == "curl_capture" || name == "export_curl" {
             guard await inspector.allowsRequestExport else {
                 throw ToolError("Enable cURL request export in AI Agents → Diagnostics.")
@@ -181,7 +189,7 @@ extension MCPToolbox {
         }.suffix(100).map { $0 }
     }
 
-    private func debugAction(_ name: String, _ input: [String:JSONValue], _ app: MCPApp) async throws -> JSONValue {
+    func debugAction(_ name: String, _ input: [String:JSONValue], _ app: MCPApp) async throws -> JSONValue {
         let command = DebugAction(name:name,payload:String(decoding:JSONValue.object(input).encoded(),as:UTF8.self))
         let reply = try await send(.debugAction(command), to:app)
         if case .error(let error) = reply { throw error }
@@ -198,6 +206,7 @@ extension MCPToolbox {
         var cursor = max(0,args.int("after") ?? 0)
         let limit = min(200,max(1,args.int("limit") ?? 200))
         let query = args.string("query") ?? ""
+        let filter = try await criteria(args)
         repeat {
             try Task.checkCancellation()
             var request: [String: JSONValue] = ["limit": .int(Int64(limit))]
@@ -212,7 +221,11 @@ extension MCPToolbox {
             var all = data["events"]?.arrayValue ?? []
             if data["inspect_json"] == false { all = all.map(NetworkTraceWindow.withoutSchema) }
             cursor = max(cursor,Int(all.compactMap { $0["id"]?.intValue }.max() ?? 0))
-            let events = all.filter { NetworkAnalysis.matches($0,query:query) }
+            let marks = await diagnosticsState.annotations(peer: app.id, floor: data["cleared_through"]?.intValue ?? 0)
+            output["marks"] = .object(marks)
+            if !marks.isEmpty { all = all.map { NetworkAnalysis.annotate($0, marks: marks) } }
+            let candidates = all.filter { NetworkAnalysis.matches($0,query:query) }
+            let events = try await filtered(candidates, page: data, filter: filter, app: app)
             if name == "response_contract" {
                 guard let id = args.int("id"), let event = events.first(where:{ $0["id"]?.intValue == Int64(id) }) else {
                     throw ToolError("Select an event still in the current capture.")
@@ -244,15 +257,30 @@ extension MCPToolbox {
               let code = args.raw["status"]?.intValue, (200...599).contains(code) else {
             throw ToolError("Use an exact method, host, path without query or wildcards, and HTTP status 200–599.")
         }
+        let query = try NetworkFields.map(args.raw["query_params"], headers: false)
+        let headers = try NetworkFields.map(args.raw["response_headers"], headers: true)
+        let required = try NetworkFields.map(args.raw["request_headers"], headers: true)
+        guard args.raw["body"] == nil || args.raw["body"]?.stringValue != nil else { throw ToolError("Use a JSON string for the response body.") }
         let body = args.raw["body"]?.stringValue ?? ""
         guard body.utf8.count <= 32768, body.isEmpty || (try? JSONValue.parse(Data(body.utf8))) != nil else {
             throw ToolError("Supply a valid JSON response up to 32 KiB.")
         }
         let delay = args.int("delay_ms") ?? 0, ttl = args.int("ttl_seconds") ?? 60
         guard (0...10000).contains(delay), (1...300).contains(ttl) else { throw ToolError("Use 0–10000 ms and 1–300 seconds.") }
-        return ["method":.string(method),"host":.string(host),"path":.string(path),"status":.int(code),
+        var fields: [String:JSONValue] = ["method":.string(method),"host":.string(host),"path":.string(path),"status":.int(code),
                 "delay_ms":.int(Int64(delay)),"ttl_seconds":.int(Int64(ttl)),"once":.bool(args.bool("once") ?? true),
                 "timeout":.bool(args.bool("timeout") ?? false),"body":.string(body),"rule_id":.string(UUID().uuidString)]
+        if !query.isEmpty { fields["query_params"] = .object(query) }
+        if !headers.isEmpty { fields["response_headers"] = .object(headers) }
+        if !required.isEmpty { fields["request_headers"] = .object(required) }
+        if let value = args.raw["operation_name"] {
+            guard let name = value.stringValue,
+                  name.range(of: #"^[_A-Za-z][_0-9A-Za-z]{0,127}\z"#, options: .regularExpression) != nil else {
+                throw ToolError("Choose an exact GraphQL operation name up to 128 characters.")
+            }
+            fields["operation_name"] = value
+        }
+        return fields
     }
 
     private func changeNetwork(_ name:String, _ args: Arguments, _ app: MCPApp) async throws -> MCPToolResult {
@@ -278,10 +306,20 @@ extension MCPToolbox {
                 await lab.release(device.lockKey)
                 throw error
             }
-        case "mock_clear","trace_clear": break
+        case "mock_clear":
+            if let value = args.raw["rule_id"] {
+                guard let id = value.stringValue, id.range(of: #"^[a-zA-Z0-9_.-]{1,100}\z"#, options: .regularExpression) != nil else {
+                    throw ToolError("Choose a rule ID from trace_read.")
+                }
+                try await requireMockSets(app)
+                values["rule_id"] = .string(id)
+            }
+        case "trace_clear": break
         default: throw ToolError("Unknown network action.")
         }
+        if name == "mock_set" { try await requireMockSets(app, for: values) }
         let result = try await debugAction(name,values,app)
+        if name == "trace_clear" { await diagnosticsState.clearMarks(peer: app.id) }
         return .report(result["message"]?.stringValue ?? "Applied to \(app.name).",data:result)
     }
 
@@ -298,7 +336,14 @@ extension MCPToolbox {
             input["config"] = config
         }
         let current = try await debugAction("trace_read",["limit":1],app)
-        guard current["mock"]?.objectValue == nil, current["paused"]?.boolValue != true, current["offline"] != true, (current["delay_ms"]?.intValue ?? 0) == 0 else {
+        if rule["request_headers"] != nil || rule["operation_name"] != nil {
+            guard current["advanced_matchers"] == true else { throw ToolError("Relaunch the app to enable header and GraphQL matching.") }
+        }
+        if rule["query_params"] != nil || rule["response_headers"] != nil {
+            guard current["mocks"]?.arrayValue != nil else { throw ToolError("Relaunch the app with the current Voly agent to use rule sets.") }
+        }
+        guard current["mocks"]?.arrayValue?.contains(where: { $0["active"] == true }) != true,
+              (current["mocks"]?.arrayValue != nil || current["mock"]?.objectValue == nil), current["paused"]?.boolValue != true, current["offline"] != true, (current["delay_ms"]?.intValue ?? 0) == 0 else {
             throw ToolError("Resume capture and remove active rules and latency or offline settings first.")
         }
         rule["once"] = true

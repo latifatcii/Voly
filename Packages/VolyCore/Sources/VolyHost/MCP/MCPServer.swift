@@ -29,7 +29,7 @@ public struct MCPTool: Sendable, Equatable {
                 "title": .string(title),
                 "readOnlyHint": .bool(!changesApp),
                 "destructiveHint": .bool(changesApp),
-                "openWorldHint": false,
+                "openWorldHint": .bool(name == "network_repeat"),
             ],
         ]
     }

@@ -20,6 +20,35 @@ public actor DiagnosticsState {
         return .report("\(items.count) links saved for this session.", data: ["urls": .array(items.map(JSONValue.string))])
     }
 
+    private var marks: [String: [String: JSONValue]] = [:]
+
+    func mark(peer: String, id: Int64, enabled: Bool, note: String, color: String? = nil) throws {
+        guard note.utf8.count <= 512, note.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw ToolError("Use a single line up to 512 bytes.")
+        }
+        let key = String(id)
+        if enabled {
+            if marks[peer] == nil, marks.count >= 32, let first = marks.keys.first { marks[first] = nil }
+            guard marks[peer]?[key] != nil || (marks[peer]?.count ?? 0) < 500 else {
+                throw ToolError("Unmark a request before adding another bookmark.")
+            }
+            if let color {
+                guard NetworkAnalysis.colors.contains(color) else { throw ToolError("Choose a supported bookmark color.") }
+                marks[peer, default: [:]][key] = ["note":.string(note), "color":.string(color)]
+            } else {
+                marks[peer, default: [:]][key] = .string(note)
+            }
+        } else {
+            marks[peer]?[key] = nil
+        }
+    }
+
+    func clearMarks(peer: String) { marks[peer] = nil }
+    func annotations(peer: String, floor: Int64) -> [String: JSONValue] {
+        if floor > 0 { marks[peer] = marks[peer]?.filter { (Int64($0.key) ?? 0) > floor } }
+        return marks[peer] ?? [:]
+    }
+
     private var contracts: [String: JSONValue] = [:]
     private var busy = Set<String>()
     public init() {}
@@ -58,35 +87,70 @@ public actor DiagnosticsState {
 }
 
 public enum NetworkAnalysis {
+    public static let colors = ["red","orange","yellow","green","blue","purple"]
     public static func route(_ event: JSONValue) -> String {
         (event["method"]?.stringValue ?? "") + " " + (event["host"]?.stringValue ?? "") + (event["path"]?.stringValue ?? "")
     }
 
+    static func annotate(_ event: JSONValue, marks: [String: JSONValue]) -> JSONValue {
+        guard let id = event["id"]?.intValue, var row = event.objectValue else { return event }
+        let note = marks[String(id)]
+        guard note != nil || row["marked"] != nil else { return event }
+        row["marked"] = note == nil ? nil : true
+        row["note"] = note?["note"] ?? note
+        row["color"] = note?["color"]
+        return .object(row)
+    }
+
     public static func matches(_ event: JSONValue, query: String) -> Bool {
+        if query.isEmpty { return true }
         let name = route(event).lowercased()
-        return query.lowercased().split(whereSeparator: \.isWhitespace).allSatisfy { token in
+        func match(_ token: Substring) -> Bool {
             let parts = token.split(separator: ":", maxSplits: 1)
             guard parts.count == 2 else { return name.contains(token) }
             let value = String(parts[1])
             switch parts[0] {
             case "method": return event["method"]?.stringValue?.lowercased() == value
-            case "host": return event["host"]?.stringValue?.lowercased().contains(value) == true
-            case "mocked": return (event["mocked"]?.boolValue ?? false) == (value == "true")
-            case "status", "slow":
-                let number = event[parts[0] == "slow" ? "duration_ms" : "status"]?.doubleValue ?? 0
+            case "scheme", "color": return event[String(parts[0])]?.stringValue?.lowercased() == value
+            case "host", "path", "note": return event[String(parts[0])]?.stringValue?.lowercased().contains(value) == true
+            case "mocked", "marked", "failed":
+                let failed = (event["status"]?.intValue ?? 0) >= 400 || event["error"]?.stringValue?.isEmpty == false
+                let flag = parts[0] == "failed" ? failed : event[String(parts[0])]?.boolValue ?? false
+                return Bool(value) == flag
+            case "id", "bytes", "status", "slow":
+                let key = parts[0] == "slow" ? "duration_ms" : String(parts[0])
+                guard let number = event[key]?.doubleValue else { return false }
+                if key == "status", value.count == 3, value.hasSuffix("xx") {
+                    return (200...599).contains(number) && String(Int(number / 100)) == String(value.prefix(1))
+                }
                 let op = value.prefix(while: { "<>=".contains($0) })
-                let suffix = value.dropFirst(op.count)
-                guard let threshold = Double(suffix.hasSuffix("ms") ? suffix.dropLast(2) : suffix) else { return false }
+                var suffix = value.dropFirst(op.count)
+                var factor = 1.0
+                if key == "bytes", suffix.hasSuffix("kb") || suffix.hasSuffix("mb") {
+                    factor = suffix.hasSuffix("mb") ? 1048576 : 1024
+                    suffix = suffix.dropLast(2)
+                } else if key == "duration_ms", suffix.hasSuffix("ms") {
+                    suffix = suffix.dropLast(2)
+                }
+                guard let scalar = Double(suffix) else { return false }
+                let threshold = scalar * factor
                 switch op {
                 case ">=": return number >= threshold
                 case "<=": return number <= threshold
                 case ">": return number > threshold
                 case "<": return number < threshold
-                default: return parts[0] == "slow" ? number >= threshold : number == threshold
+                case "", "=": return parts[0] == "slow" && op.isEmpty ? number >= threshold : number == threshold
+                default: return false
                 }
             default: return name.contains(token)
             }
         }
+        return query.lowercased().split(separator: "|").contains { group in
+            let terms = group.split(whereSeparator: \.isWhitespace)
+            return !terms.isEmpty && terms.allSatisfy { token in
+                token.hasPrefix("-") ? !match(token.dropFirst()) : match(token)
+            }
+        } || query.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     public static func summarize(_ events: [JSONValue]) -> JSONValue {
@@ -121,6 +185,7 @@ public struct NetworkTraceWindow: Sendable {
     public private(set) var evicted: Int = 0
     private var cleared: Int64 = 0
     private var inspecting = false
+    private var lastMarks: [String:JSONValue] = [:]
     private let capacity: Int
 
     public init(capacity: Int = 5000) { self.capacity = max(1, capacity) }
@@ -136,6 +201,10 @@ public struct NetworkTraceWindow: Sendable {
         if let enabled = page["inspect_json"]?.boolValue {
             if inspecting && !enabled { events = events.map(Self.withoutSchema) }
             inspecting = enabled
+        }
+        if let marks = page["marks"]?.objectValue, marks != lastMarks {
+            lastMarks = marks
+            events = events.map { NetworkAnalysis.annotate($0, marks: marks) }
         }
         for row in page["events"]?.arrayValue ?? [] {
             guard let id = row["id"]?.intValue, id > cursor else { continue }

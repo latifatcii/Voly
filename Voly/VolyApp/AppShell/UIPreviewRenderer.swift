@@ -27,7 +27,10 @@ enum UIPreviewRenderer {
         for tab in DetailTab.allCases {
             await render(connected, tab: tab, to: outputDirectory.appendingPathComponent("\(tab.rawValue).png"))
         }
-        for (tab, name) in [(DetailTab.network, "insights"), (.network, "simulation"), (.studio, "agents"), (.studio, "report")] {
+        let variants: [(DetailTab, String)] = [
+            (.network, "insights"), (.network, "simulation"), (.studio, "agents"), (.studio, "report")
+        ] + NetworkPreview.allCases.map { (.network, $0.rawValue) }
+        for (tab, name) in variants {
             variant = name
             await render(connected, tab: tab, to: outputDirectory.appendingPathComponent("\(name).png"))
         }
@@ -43,8 +46,13 @@ enum UIPreviewRenderer {
     private static func render(_ session: InspectorSession, tab: DetailTab, to url: URL) async {
         let controller = InspectorWindowController(session: session, initialTab: tab)
         let panel = controller.panel
+        var viewport = size
+        // Taller examples expose the whole form without changing the inspector width.
+        if NetworkPreview.current == .fields { viewport.height = 1040 }
+        if NetworkPreview.current == .filters { viewport.height = 850 }
+        if NetworkPreview.current == .edit { viewport.height = 900 }
         // Far off every display: laid out and drawn, never seen.
-        panel.setFrame(CGRect(origin: CGPoint(x: -20_000, y: -20_000), size: size), display: true)
+        panel.setFrame(CGRect(origin: CGPoint(x: -20_000, y: -20_000), size: viewport), display: true)
         panel.orderFrontRegardless()
         try? await Task.sleep(for: .milliseconds(700))
         if let view = panel.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {

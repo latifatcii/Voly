@@ -5,6 +5,10 @@ import XCTest
 
 private struct Event: Decodable {
     let id: Int
+    let scheme: String
+    let host: String
+    let port: Int
+    let time_ms: Int64
     let path: String
     let status: Int
     let duration_ms: Double
@@ -12,9 +16,34 @@ private struct Event: Decodable {
     let rule_id: String?
     let error: String?
     let shape: String?
+    let response_kind: String?
+    let http_version: String?
+}
+
+private struct Message: Decodable {
+    let status: Int?
+    let headers: [String: String]
+    let body: String?
+    let redacted: Bool
+    let pending: Bool?
+}
+
+private struct Rule: Decodable {
+    let rule_id: String
+    let query_count: Int
+    let header_count: Int
+    let request_header_count: Int
+    let has_operation: Bool
+    let hits: Int
 }
 
 private struct ResultState: Decodable {
+    let request: Message?
+    let response: Message?
+    let advanced_matchers: Bool?
+    let details_enabled: Bool?
+    let details_ids: [Int]?
+    let mocks: [Rule]?
     let error: String?
     let events: [Event]?
     let dropped: Int?
@@ -70,16 +99,28 @@ private struct Session {
         let command = DebugAction(name: name, payload: input)
         guard case .debugResult(let reply) = try await send(.debugAction(command), id: 2),
               reply.name == name else { throw TestError.malformedReply }
-        // Query and request headers may appear only in the explicit export.
-        // The response and the simulated body must stay private in every reply.
-        let forbidden = ["fixture-value", "fixture-mock"]
-            + (name == "export_curl" ? [] : ["fixture-query", "fixture-header"])
+        // Secrets are private in every reply. Other values require an explicit read.
+        var forbidden = ["fixture-secret"]
+        if name != "network_details" {
+            forbidden += ["fixture-value", "fixture-mock", "fixture-debug"]
+            if name != "export_curl" { forbidden += ["fixture-query", "fixture-header", "FixtureOp"] }
+        }
         for marker in forbidden {
             XCTAssertFalse(reply.payload.contains(marker), "Unexpected private fixture value in \(name).")
         }
         let state = try JSONDecoder().decode(ResultState.self, from: Data(reply.payload.utf8))
         if let message = state.error { throw TestError.unavailable(message) }
         return state
+    }
+
+    func details(_ id: Int) async throws -> ResultState {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while ContinuousClock.now < deadline {
+            let result = try await action("network_details", "{\"id\":\(id)}")
+            if result.response?.pending != true { return result }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw TestError.timedOut("app read of response body")
     }
 
     func waitFor(_ condition: String, matching predicate: ([Event]) -> Bool) async throws -> [Event] {
@@ -134,6 +175,10 @@ final class CaptureTests: XCTestCase {
             XCTAssertEqual(initial.count, 34)
             XCTAssertEqual(initial.map(\.id), Array(1...34))
             XCTAssertTrue(initial.allSatisfy { $0.status == 200 && !$0.mocked })
+            let loopbackPort = try XCTUnwrap(initial.first?.port)
+            XCTAssertTrue(initial.allSatisfy {
+                $0.time_ms > 0 && $0.scheme == "http" && $0.host == "127.0.0.1" && $0.port == loopbackPort
+            })
 
             // Reattach through the normal app namespace. A second launch-time
             // observer would lose the first agent's history at this point.
@@ -143,10 +188,18 @@ final class CaptureTests: XCTestCase {
             XCTAssertEqual(history.events?.prefix(34).map(\.id), initial.map(\.id))
             try await session.action("trace_clear")
             try await session.action("trace_pause", #"{"paused":false,"inspect_json":true}"#)
-            try await session.action("curl_capture", #"{"enabled":true,"host":"127.0.0.1","ttl_seconds":30}"#)
+            let consent = try await session.action("curl_capture",
+                #"{"enabled":true,"host":"127.0.0.1","include_response":true,"ttl_seconds":30}"#)
+            XCTAssertEqual(consent.details_enabled, true)
+            try await session.action("mock_set", #"""
+                {"method":"GET","host":"127.0.0.1","path":"/orders","status":502,
+                 "rule_id":"nonmatching","query_params":{"test":"something-else"},"once":false}
+                """#)
             try await session.action("mock_set", #"""
                 {"method":"GET","host":"127.0.0.1","path":"/orders","status":429,
-                 "rule_id":"test1","body":"{\"x\":\"fixture-mock\"}","delay_ms":75,"once":true}
+                 "rule_id":"test1","body":"{\"x\":\"fixture-mock\"}","delay_ms":75,"once":true,
+                 "query_params":{"test":"fixture-query"},"response_headers":{"X-Fixture":"fixture-debug"},
+                 "request_headers":{"x-test":"fixture-header"},"operation_name":"FixtureOp"}
                 """#)
             try await session.action("telemetry")
             let mocked = try await session.waitFor("one-shot mock") { $0.contains(where: \.mocked) }
@@ -165,21 +218,49 @@ final class CaptureTests: XCTestCase {
             let ids = try XCTUnwrap(state.curl_ids)
             let real = try XCTUnwrap(resumed.first { $0.id > intercepted.id && $0.path == "/orders" && $0.status == 200 })
             XCTAssertTrue(ids.contains(real.id))
+            XCTAssertEqual(real.response_kind, "json")
+            XCTAssertEqual(real.http_version, "h1")
             XCTAssertTrue(ids.contains(intercepted.id))
+            XCTAssertEqual(state.advanced_matchers, true)
+            XCTAssertEqual(state.details_enabled, true)
+            XCTAssertEqual(state.details_ids, ids)
+            XCTAssertEqual(state.mocks?.map(\.rule_id), ["test1", "nonmatching"])
+            XCTAssertEqual(state.mocks?.first?.hits, 1)
+            XCTAssertEqual(state.mocks?.first?.header_count, 1)
+            XCTAssertEqual(state.mocks?.first?.request_header_count, 1)
+            XCTAssertEqual(state.mocks?.first?.has_operation, true)
+            XCTAssertEqual(state.mocks?.first?.query_count, 1)
+            let mockDetails = try await session.details(intercepted.id)
+            XCTAssertEqual(mockDetails.response?.status, 429)
+            XCTAssertEqual(mockDetails.response?.headers["X-Fixture"], "fixture-debug")
+            XCTAssertTrue(try XCTUnwrap(mockDetails.response?.body).contains("fixture-mock"))
+            let realDetails = try await session.details(real.id)
+            XCTAssertEqual(realDetails.request?.headers["X-Test"], "fixture-header")
+            XCTAssertEqual(realDetails.response?.status, 200)
+            XCTAssertEqual(realDetails.response?.headers["Cache-Control"], "max-age=0")
+            XCTAssertNil(realDetails.response?.headers["Set-Cookie"])
+            XCTAssertEqual(realDetails.response?.redacted, true)
+            XCTAssertTrue(try XCTUnwrap(realDetails.response?.body).contains("fixture-value"))
+            XCTAssertTrue(try XCTUnwrap(realDetails.response?.body).contains("REDACTED"))
             XCTAssertFalse(resumed.contains { $0.path == "/platform/orders" && ids.contains($0.id) })
             let exported = try await session.action("export_curl", "{\"id\":\(real.id)}")
             XCTAssertEqual(exported.method, "GET")
             XCTAssertEqual(exported.redacted, false)
             XCTAssertEqual(exported.headers?["X-Test"], "fixture-header")
-            XCTAssertTrue(try XCTUnwrap(exported.url).hasSuffix("/orders?test=fixture-query"))
+            XCTAssertEqual(exported.url, "http://127.0.0.1:\(loopbackPort)/orders?test=fixture-query&operationName=FixtureOp")
             try await session.action("curl_capture", #"{"enabled":false}"#)
             let erased = try await session.action("trace_read")
             XCTAssertNil(erased.curl_ids)
+            XCTAssertEqual(erased.details_enabled, false)
+            XCTAssertEqual(erased.details_ids, [])
             let vitals = try await session.action("telemetry")
             XCTAssertEqual(vitals.warming_up, false)
             XCTAssertGreaterThan(try XCTUnwrap(vitals.memory_mb), 0)
             XCTAssertGreaterThanOrEqual(try XCTUnwrap(vitals.fps), 0)
-            try await session.action("mock_clear", #"{"rule_id":"test1"}"#)
+            let remaining = try await session.action("mock_clear", #"{"rule_id":"test1"}"#)
+            XCTAssertEqual(remaining.mocks?.map(\.rule_id), ["nonmatching"])
+            let empty = try await session.action("mock_clear")
+            XCTAssertEqual(empty.mocks?.count, 0)
             try await session.action("throttle", #"{"delay_ms":0,"offline":true,"ttl_seconds":10}"#)
             _ = try await session.waitFor("offline") { $0.contains { $0.error == "offline or unknown host" } }
             try await session.action("throttle", #"{"delay_ms":0,"offline":false}"#)

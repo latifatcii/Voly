@@ -48,8 +48,9 @@ history across Android 16's two launch loader namespaces and later reconnects.
   attaches an application interceptor to each supported call. This requires
   the expected class and field names and a mutable per-call list. The fixture
   exercises OkHttp 4.12. Each event represents one application call, including
-  any redirects and retries. Timing ends at response headers and byte counts
-  use the reported content length, with zero for unknown length.
+  any redirects and retries. The trace includes the HTTP scheme, host and
+  effective port. Timing starts at interception and ends at response headers.
+  Byte counts use the reported content length, with zero for unknown length.
 - Platform `HttpURLConnection` observation relies on matching response cache
   callbacks. The agent leaves existing caches alone. Cache bypasses and
   failures can be absent. Only OkHttp supports mocks, offline mode, delay and
@@ -65,11 +66,37 @@ in-flight records. Traces omit queries, headers and body values. Hosts,
 route labels and optional JSON keys may still carry identifying information.
 Rules default to one use and expire after 60 seconds. The maximum lifetime is
 300 seconds, the maximum delay is 10 seconds and test JSON is limited to
-32 KiB. `telemetry` samples process CPU, PSS and Choreographer timing on
-demand for five seconds after each request.
+32 KiB. Up to 20 concurrent rules match method, exact host and path. Optional
+conditions include decoded query pairs, request headers and a GraphQL
+`operation_name`. Repeated query names match any exact value. Request headers
+use the first value, ignoring case only in the field name. The GraphQL name
+comes from `operationName` in the GET query or in a built-in UTF-8 JSON body
+up to 16 KiB for other methods. All conditions must match. The most conditions
+win, then the newest rule. Setting the same route and conditions replaces it.
+Use `mock_clear` with `rule_id` to remove one or omit it to remove all.
+Each of `query_params`, `request_headers` and `response_headers` can contain
+up to 20 entries per rule. The agent rejects credential-bearing fields and
+reserved headers.
+`telemetry` samples process CPU, PSS and Choreographer timing on demand for
+five seconds after each request.
+
+The host's `network_capture` enables `curl_capture` with `include_response`
+on the agent for one exact host, 1–300 seconds and up to 20 OkHttp calls.
+`network_details` reads one exchange by ID. The trace contains only IDs and
+summary fields. Capture accepts UTF-8 JSON, forms and plain text, with 16 KiB
+for request bodies, 256 KiB for responses and 16 KiB for headers on each side.
+Known credential fields are filtered, but arbitrary application data can
+still be sensitive. Disable, pause, clear or start another capture to discard
+all details, including unfinished samples.
+
+For streamed OkHttp responses Voly copies only the bytes read by the app.
+While `pending` is true, read the same ID again after the app consumes the
+response. Partial, oversized, unsupported and cross-host redirected response
+bodies are omitted. Voly never asks the app to write a request body again.
+Custom, streaming and one-shot request bodies are omitted.
 
 `scripts/android-agent-test.sh` runs JVM tests on the Compose version matrix
-and exercises independent OkHttp chains without a network connection.
+and exercises independent OkHttp chains and a local loopback server.
 `scripts/android-network-test.sh --build-only` compiles the loopback app and
 host XCTest without a device. To exercise the entire launch path on a clean
 disposable emulator, set `VOLY_ANDROID_NETWORK_TEST=1` and pass an emulator

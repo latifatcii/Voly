@@ -1,3 +1,4 @@
+import Network
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
@@ -17,6 +18,13 @@ private final class FakeInspector: MCPInspecting, @unchecked Sendable {
     var showsPreferenceValues = true
     var allowsNetworkRead = false
     var allowsRequestExport = false
+    var networkFilterLibrary: NetworkFilterLibrary?
+    var allowsNetworkDetails = false
+    var repeatConfirmation: (@Sendable (String) throws -> Void)?
+    func confirmNetworkRepeat(_ preview: String, for app: MCPApp) async throws {
+        guard let repeatConfirmation else { throw InspectorError.unavailable("Repeat cancelled.") }
+        try repeatConfirmation(preview)
+    }
     var allowsNetworkChanges = false
     var allowsDeviceControls = false
     var allowsPerformance = false
@@ -206,7 +214,7 @@ final class MCPToolboxTests: XCTestCase {
         XCTAssertEqual(changing, ["set_property", "set_constraint", "navigate", "set_language", "open_url",
                                   "set_user_default", "relaunch_app", "test_localizations",
                                   "apply_source_change", "undo_changes", "redo_changes", "run_ui_matrix", "device_control",
-                                  "trace_pause", "trace_clear", "curl_capture", "capture_launch", "mock_set", "mock_clear",
+                                  "trace_pause", "trace_clear", "curl_capture", "network_capture", "network_repeat", "network_save_filter", "trace_mark", "capture_launch", "mock_set", "mock_clear",
                                   "throttle", "response_contract", "run_scenario", "save_link"])
         XCTAssertEqual(Set(MCPToolbox.definitions.map(\.name)).count, MCPToolbox.definitions.count)
     }
@@ -1371,5 +1379,357 @@ extension MCPToolboxTests {
         let raw = "Started UI\nAuthorization: Bearer 123\ntoken=42\ncontact hello@example.org\nhttps://example.org/path?t=42\nUI present"
         XCTAssertEqual(MCPToolbox.consoleLines(raw, filter:"ui"), ["Started UI","UI present"])
         XCTAssertEqual(MCPToolbox.consoleLines(raw, filter:""), ["Started UI","UI present"])
+    }
+}
+
+
+extension MCPToolboxTests {
+    private func capturedAgent(_ origin: String = "https://fixture.test", revokeOn: Int = -1) {
+        _ = useDiagnostics()
+        inspector.allowsNetworkDetails = true
+        inspector.answer = { [weak inspector] command, _ in
+            guard case .debugAction(let action) = command else { return .ack }
+            let value: JSONValue
+            if inspector?.sent.count == revokeOn { inspector?.accessLevel = .readOnly }
+            let args = try JSONValue.parse(Data(action.payload.utf8))
+            switch action.name {
+            case "trace_read":
+                value = ["details_enabled": true, "details_ids": [9,10], "mocks": [],
+                         "events":[["id":9,"method":"POST","host":"fixture.test","path":"/test","status":201,"bytes":4096],
+                                   ["id":10,"method":"POST","host":"fixture.test","path":"/test","status":500,"bytes":5]]]
+            case "network_details":
+                value = ["id": args["id"] ?? 0,
+                         "request":["url":.string(origin + "/test?a=one+two&a=%2B"),"method":"POST",
+                                    "headers":["Content-Type":"application/json"],"body":"{\"operationName\":\"Items\"}"],
+                         "response":["status": args["id"] == 9 ? 201 : 500,
+                                     "headers":["X-Example":"yes"], "body":"{\"items\":[{\"count\":12}]}"]]
+            case "curl_capture": value = ["details_enabled":args["include_response"] ?? false]
+            default: value = args
+            }
+            return .debugResult(.init(name:action.name,payload:String(decoding:value.encoded(),as:UTF8.self)))
+        }
+    }
+
+    func testExchangeAccessIsSeparateAndOlderAgentsCannotSilentlyBroadenMockRules() async throws {
+        let agent = useDiagnostics()
+        inspector.allowsRequestExport = true
+        for name in ["network_capture", "network_details", "network_repeat", "network_search", "compose_curl", "trace_export", "network_compare"] {
+            let denied = try await call(name, ["enabled":true,"id":9,"include_details":true])
+            XCTAssertTrue(denied.isError, name)
+        }
+        XCTAssertTrue(inspector.sent.isEmpty)
+        inspector.allowsNetworkDetails = true
+        let old = try await call("network_capture", ["enabled":true,"host":"example.org"])
+        XCTAssertTrue(old.isError)
+        let set = try await call("mock_set", ["method":"GET","host":"example.org","path":"/test","status":503,"query_params":["page":"2"]])
+        XCTAssertTrue(set.isError)
+        let clear = try await call("mock_clear", ["rule_id":"abc"])
+        XCTAssertTrue(clear.isError)
+        let commands = await agent.commands
+        XCTAssertEqual(commands, ["trace_read","trace_read","trace_read"])
+        inspector.accessLevel = .readOnly
+        inspector.temporaryWriteTarget = "one"
+        let temporary = try await call("network_capture", ["enabled":true, "host":"example.org"])
+        XCTAssertTrue(temporary.isError)
+    }
+
+    func testExchangeQuerySearchProjectionAndDetailsDoNotLeakIntoPlainHAR() async throws {
+        capturedAgent()
+        let capture = try await call("network_capture", ["enabled":true,"host":"fixture.test"])
+        XCTAssertEqual(capture.structuredContent?["details_enabled"],true)
+        let details = try await call("network_details", ["id":9])
+        XCTAssertEqual(details.structuredContent?["request"]?["operation_name"],"Items")
+        XCTAssertEqual(details.structuredContent?["request"]?["query"],[["name":"a","value":"one two"],["name":"a","value":"+"]])
+        let search = try await call("network_search", ["text":"x-EXAMPLE"])
+        XCTAssertEqual(search.structuredContent?["matches"]?.arrayValue?.count,2)
+        let path = try await call("network_details", ["id":9,"json_path":"$.items[0].count"])
+        XCTAssertEqual(path.structuredContent,["value":12,"id":9])
+        let invalid = try await call("network_details", ["id":9,"json_path":"$.items[-1].count"])
+        XCTAssertTrue(invalid.isError)
+        let diff = try await call("network_compare", ["id":9,"other_id":10,"include_details":true])
+        XCTAssertTrue(diff.structuredContent?["differences"]?.arrayValue?.contains { $0["path"] == "$.response.status" } == true)
+        let plain = try await call("trace_export", ["query":"bytes:>=4kb -status:5xx"])
+        let row = plain.structuredContent?["log"]?["entries"]?.arrayValue
+        XCTAssertEqual(row?.count,1)
+        XCTAssertNil(row?.first?["response"]?["content"]?["text"])
+        XCTAssertNil(row?.first?["request"]?["postData"])
+        let rich = try await call("trace_export", ["include_details":true])
+        XCTAssertEqual(rich.structuredContent?["log"]?["entries"]?.arrayValue?.first?["response"]?["content"]?["text"],
+                       details.structuredContent?["response"]?["body"])
+    }
+
+    func testMarkUpdatesCachedRowsAndRemainsProcessScoped() async throws {
+        capturedAgent()
+        let tools = toolbox()
+        var window = NetworkTraceWindow()
+        let old = await tools.call("trace_read", arguments:[:])
+        window.consume(try XCTUnwrap(old?.structuredContent))
+        _ = await tools.call("trace_mark", arguments:["id":9,"marked":true,"note":"yellow","color":"blue"])
+        let marked = await tools.call("trace_read", arguments:["query":"marked:true note:YELLOW","filter":["rules":[["field":"color","value":"blue"]]]])
+        XCTAssertEqual(marked?.structuredContent?["events"]?.arrayValue?.count,1)
+        window.consume(try XCTUnwrap(marked?.structuredContent))
+        XCTAssertEqual(window.events.first?["note"],"yellow")
+        XCTAssertEqual(window.events.first?["color"],"blue")
+        let other = await tools.diagnosticsState.annotations(peer:"other",floor:0)
+        XCTAssertTrue(other.isEmpty)
+        _ = await tools.call("trace_mark", arguments:["id":9,"marked":false])
+        let fresh = await tools.call("trace_read", arguments:[:])
+        window.consume(try XCTUnwrap(fresh?.structuredContent))
+        XCTAssertNil(window.events.first?["note"])
+    }
+
+    func testUnsafeDraftAndMockInputsCannotChangeScopeOrSend() async throws {
+        capturedAgent()
+        let denied = try await call("compose_curl", ["id":9])
+        XCTAssertTrue(denied.isError)
+        inspector.allowsRequestExport = true
+        let command = try await call("compose_curl", ["id":9,"body":"@file","headers":["X-Demo":"O'Brien"]])
+        XCTAssertTrue(command.text.contains("--data-raw '@file'"))
+        let inputs: [JSONValue] = [
+            ["id":9,"url":"http://fixture.test/test"], ["id":9,"url":"https://fixture.test:8443/test"],
+            ["id":9,"url":"https://fixture.test@other.test"], ["id":9,"url":"https://fixture.test/#extra"],
+            ["id":9,"headers":["Host":"elsewhere"]], ["id":9,"headers":["AUTHORIZATION":"Basic x"]],
+            ["id":9,"headers":["X-A":"a","x-a":"b"]], ["id":9,"method":"GET"],
+            ["id":9,"method":"TRACE"], ["id":9,"headers":["X-A":"a\r\nHost: other"]]
+        ]
+        for input in inputs {
+            let invalid = try await call("compose_curl", input)
+            XCTAssertTrue(invalid.isError, String(describing:input))
+        }
+        for name in ["connection","SET-cookie","content-Length","TE","Location","Invalid:Key","X-Token"] {
+            XCTAssertThrowsError(try NetworkFields.map(.object([name:"test"]),headers:true))
+        }
+        XCTAssertThrowsError(try NetworkFields.map(["page":1],headers:false))
+        XCTAssertThrowsError(try NetworkFields.map(["access_token":"value"],headers:false))
+        let cancel = try await call("network_repeat", ["id":9])
+        XCTAssertTrue(cancel.isError && cancel.text.contains("cancelled"),cancel.text)
+    }
+
+    func testRevocationDuringFinalRepeatCheckCancelsTheWrite() async throws {
+        capturedAgent("http://127.0.0.1:1",revokeOn:2)
+        inspector.repeatConfirmation = { _ in }
+        let reply = try await call("network_repeat", ["id":9])
+        XCTAssertTrue(reply.isError && reply.text.contains("Change the App"),reply.text)
+    }
+
+    func testConfirmedLocalRepeatSanitizesResponseAndDoesNotFollowRedirects() async throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:.any)
+        let listener = try NWListener(using:params)
+        defer { listener.cancel() }
+        let ready = expectation(description:"listening")
+        let received = expectation(description:"one approved request")
+        received.assertForOverFulfill = true
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        let queue = DispatchQueue(label:"VolyTests.Replay")
+        listener.newConnectionHandler = { connection in
+            connection.start(queue:queue)
+            connection.receive(minimumIncompleteLength:1,maximumLength:16384) { data,_,_,_ in
+                let text = String(decoding:data ?? Data(),as:UTF8.self)
+                XCTAssertTrue(text.hasPrefix("POST /test?a=one+two&a=%2B "))
+                XCTAssertFalse(text.lowercased().contains("cookie:"))
+                XCTAssertFalse(text.lowercased().contains("authorization:"))
+                let body = #"{"token":"private","result":12}"#
+                let reply = "HTTP/1.1 302 Found\r\nContent-Length: \(body.utf8.count)\r\nContent-Type: application/json\r\nLocation: /other\r\nSet-Cookie: id=private\r\nConnection: close\r\n\r\n" + body
+                received.fulfill()
+                connection.send(content:Data(reply.utf8),completion:.contentProcessed { _ in connection.cancel() })
+            }
+        }
+        listener.start(queue:queue)
+        await fulfillment(of:[ready],timeout:4)
+        let port = try XCTUnwrap(listener.port)
+        capturedAgent("http://127.0.0.1:\(port)")
+        inspector.repeatConfirmation = { preview in
+            XCTAssertTrue(preview.contains("--request 'POST'"))
+            XCTAssertTrue(preview.contains("/test?a=one+two&a=%2B"))
+        }
+        let reply = try await call("network_repeat", ["id":9])
+        await fulfillment(of:[received],timeout:4)
+        XCTAssertFalse(reply.isError,reply.text)
+        let response = try XCTUnwrap(reply.structuredContent?["response"])
+        XCTAssertEqual(response["status"],302)
+        XCTAssertEqual(response["redacted"],true)
+        XCTAssertFalse(String(decoding:response.encoded(),as:UTF8.self).contains("private"))
+        XCTAssertTrue(response["body"]?.stringValue?.contains("result") == true)
+    }
+}
+
+extension MCPToolboxTests {
+    func testExportFollowsTheWholeRingAndEmptyFilterGroupsDoNotMatch() async throws {
+        _ = useDiagnostics()
+        inspector.answer = { command, _ in
+            guard case .debugAction(let action) = command else { return .ack }
+            let args = try JSONValue.parse(Data(action.payload.utf8))
+            let start = Int(args["after"]?.intValue ?? 0)
+            let end = min(512,start + Int(args["limit"]?.intValue ?? 0))
+            let rows: [JSONValue] = (start..<end).map { n in
+                ["id":.int(Int64(n+1)), "status":200,"method":"GET","host":"127.0.0.1",
+                 "path":"/orders","scheme":"http","port":55928,"time_ms":24,"duration_ms":5]
+            }
+            let page: JSONValue = ["events":.array(rows)]
+            return .debugResult(.init(name:action.name,payload:String(decoding:page.encoded(),as:UTF8.self)))
+        }
+        let all = try await call("trace_export")
+        let rows = try XCTUnwrap(all.structuredContent?["log"]?["entries"]?.arrayValue)
+        XCTAssertEqual(rows.count,512)
+        XCTAssertEqual(rows.first?["request"]?["url"],"http://127.0.0.1:55928/orders")
+        let result = try await call("trace_export",["query":"id:1 | | id:512 |  "])
+        XCTAssertEqual(result.structuredContent?["log"]?["entries"]?.arrayValue?.compactMap { $0["_volyId"]?.intValue },[1,512])
+        let comparison = try await call("network_compare",["id":1,"other_id":512])
+        XCTAssertEqual(comparison.structuredContent?["differences"],[])
+    }
+
+    func testAdvancedRulesFailClosedWhenFeatureIsMissing() async throws {
+        capturedAgent()
+        var fields: [String:JSONValue] = ["method":"POST","host":"fixture.test","path":"/graphql","status":418,
+            "operation_name":"ListItems", "query_params":["id":"23"], "response_headers":["X-Mock":"true"],
+            "request_headers":["Accept-Language":"tr"]]
+        let clean = try MCPToolbox.validatedRule(Arguments(.object(fields)))
+        XCTAssertEqual(clean["operation_name"],"ListItems")
+        XCTAssertEqual(clean["request_headers"],fields["request_headers"])
+        let old = try await call("mock_set",.object(fields))
+        XCTAssertTrue(old.isError)
+        XCTAssertEqual(inspector.sent.count,1)
+        fields["operation_name"] = "ListItems()"
+        XCTAssertThrowsError(try MCPToolbox.validatedRule(Arguments(.object(fields))))
+        fields["operation_name"] = nil
+        fields["request_headers"] = ["Cookie":"test"]
+        XCTAssertThrowsError(try MCPToolbox.validatedRule(Arguments(.object(fields))))
+    }
+}
+
+
+extension MCPToolboxTests {
+    func testSavedNetworkFiltersRequireDedicatedGrantAndFullWriteEvenWithoutApp() async throws {
+        inspector.appList = []
+        inspector.allowsNetworkRead = true
+        let create: JSONValue = ["action":"create", "name":"Checkout",
+                                 "filter":["methods":["POST"],"rules":[["field":"status","value":"201"]]]]
+        let noGrant = try await call("network_save_filter", create)
+        XCTAssertTrue(noGrant.isError)
+        inspector.networkFilterLibrary = await MainActor.run { NetworkFilterLibrary(defaults: nil) }
+        inspector.accessLevel = .readOnly
+        inspector.temporaryWriteTarget = "one"
+        let temporary = try await call("network_save_filter", create)
+        XCTAssertTrue(temporary.isError)
+        inspector.accessLevel = .full
+        let saved = try await call("network_save_filter", create)
+        XCTAssertEqual(saved.structuredContent?["count"], 1)
+        let duplicate = try await call("network_save_filter", create)
+        XCTAssertTrue(duplicate.isError)
+        let renamed = try await call("network_save_filter", ["action":"update", "name":"checkout", "new_name":"Orders", "pinned":false])
+        XCTAssertFalse(renamed.isError)
+        let list = try await call("network_filters")
+        let preset = try XCTUnwrap(list.structuredContent?["presets"]?.arrayValue?.first)
+        XCTAssertEqual(preset["name"], "Orders")
+        XCTAssertEqual(preset["pinned"], false)
+        XCTAssertEqual(preset["filter"]?["rules"]?.arrayValue?.first?["op"], "equals")
+        let deleted = try await call("network_save_filter", ["action":"delete","name":"Orders"])
+        XCTAssertEqual(deleted.structuredContent?["count"], 0)
+        XCTAssertTrue(inspector.sent.isEmpty)
+    }
+
+    @MainActor
+    func testSavedNetworkFiltersPersistOnlySuccessfulWrites() throws {
+        let suite = "dev.voly.tests.filters." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = NetworkFilterLibrary(defaults: defaults)
+        let preset = NetworkFilterPreset(name:"Checkout", filter:.init(statuses:[4,5], rules:[
+            .init(field:.path,op:.startsWith,value:"/orders")]))
+        try store.replace([preset])
+        XCTAssertThrowsError(try store.replace([preset, .init(name:"CHECKOUT",filter:.init(query:"api"))]))
+        XCTAssertThrowsError(try store.replace([.init(name:"Broken",filter:.init(rules:[
+            .init(field:.path,op:.regex,value:"(")]))]))
+        let reopened = NetworkFilterLibrary(defaults: defaults)
+        XCTAssertEqual(reopened.presets,[preset])
+        XCTAssertEqual(try reopened.named("checkout").filter,preset.filter)
+        try reopened.replace([])
+        XCTAssertTrue(NetworkFilterLibrary(defaults: defaults).presets.isEmpty)
+    }
+
+    func testNetworkFilterScopesExactSearchLimitAndFilteredExport() async throws {
+        capturedAgent()
+        let filter: JSONValue = ["types":["json"], "rules":[
+            ["field":"responseSize","op":"greaterOrEqual","value":"4 KB"],
+            ["field":"query","op":"equals","value":"a=+"],
+            ["field":"requestHeaders","op":"equals","value":"Content-Type: application/json"],
+            ["field":"responseBody","op":"contains","value":"count"]]]
+        let export = try await call("trace_export", ["filter":filter])
+        let entries = try XCTUnwrap(export.structuredContent?["log"]?["entries"]?.arrayValue)
+        XCTAssertEqual(entries.count,1)
+        XCTAssertNil(entries.first?["response"]?["content"]?["text"])
+        let search = try await call("network_search", ["filter":filter,"text":"ITEMS","fields":["responseBody"],"whole_word":true])
+        let group = try XCTUnwrap(search.structuredContent?["matches"]?.arrayValue?.first)
+        XCTAssertEqual(group["id"],9)
+        XCTAssertEqual(group["fields"],["response.body"])
+        let hit = try XCTUnwrap(group["hits"]?.arrayValue?.first)
+        XCTAssertEqual(hit["field"],"responseBody")
+        XCTAssertEqual(hit["offset"],2)
+        XCTAssertEqual(hit["length"],5)
+        let snippet = try XCTUnwrap(hit["snippet"]?.stringValue) as NSString
+        let start = try XCTUnwrap(hit["snippet_offset"]?.intValue)
+        XCTAssertEqual(snippet.substring(with:NSRange(location:Int(start),length:5)),"items")
+        let limited = try await call("network_search", ["text":"items","limit":1])
+        XCTAssertEqual(limited.structuredContent?["count"],1)
+        XCTAssertEqual(limited.structuredContent?["truncated"],true)
+        inspector.allowsNetworkDetails = false
+        let forbidden = try await call("trace_read", ["filter":filter])
+        XCTAssertTrue(forbidden.isError)
+    }
+
+    func testSavedSearchKeepsFieldSelectionAndMatchModeOnNewTraffic() async throws {
+        capturedAgent()
+        inspector.networkFilterLibrary = await MainActor.run { NetworkFilterLibrary(defaults: nil) }
+        let saved = try await call("network_save_filter", ["action":"create", "name":"Counts",
+            "filter":["statuses":[2],"find":["text":"c?u*t","fields":["responseBody"],"mode":"wildcard",
+                                            "caseSensitive":true,"wholeWord":true]]])
+        XCTAssertEqual(saved.structuredContent?["count"],1)
+        let applied = try await call("trace_read", ["preset":"Counts"])
+        XCTAssertEqual(applied.structuredContent?["events"]?.arrayValue?.map { $0["id"] },[9])
+        let otherSide = try await call("trace_read", ["filter":["find":["text":"count","fields":["requestBody"]]]])
+        XCTAssertEqual(otherSide.structuredContent?["events"], [])
+        let invalid = try await call("trace_read", ["filter":["find":["text":"test","filds":["responseBody"]]]])
+        XCTAssertTrue(invalid.isError)
+        inspector.allowsNetworkDetails = false
+        let revoked = try await call("trace_read", ["preset":"Counts"])
+        XCTAssertTrue(revoked.isError)
+    }
+
+    func testExplicitURLSearchCanUseMaskedSummariesWithDetailPermissionOff() async throws {
+        capturedAgent()
+        inspector.allowsNetworkDetails = false
+        let summary = try await call("network_search", ["text":"fixture.test","fields":["url"]])
+        XCTAssertEqual(summary.structuredContent?["count"], 2)
+        let privateQuery = try await call("network_search", ["text":"one+two","fields":["url"]])
+        XCTAssertEqual(privateQuery.structuredContent?["count"], 0)
+        let denied = try await call("network_search", ["text":"fixture.test","fields":["url","query"]])
+        XCTAssertTrue(denied.isError)
+        XCTAssertEqual(inspector.sent.count,2)
+    }
+
+    func testUnknownNetworkConditionsCannotSilentlyWidenResults() async throws {
+        capturedAgent()
+        let invalid: [JSONValue] = [["filter":["metods":["GET"]]], ["filter":["statuses":[404]]],
+            ["filter":["rules":[["field":"host","value":"example","operator":"notEquals"]]]],
+            ["filter":["rules":[["field":"status","op":"regex","value":"2.*"]]]],
+            ["preset":"unknown","filter":["query":"api"]]]
+        for args in invalid {
+            let reply = try await call("trace_read", args)
+            XCTAssertTrue(reply.isError, "\(args)")
+        }
+        let badScope = try await call("network_search", ["text":"items","fields":["resonseBody"]])
+        XCTAssertTrue(badScope.isError)
+    }
+
+    func testNetworkFilterReadsTypeProtocolAndKnownBytesWithoutDetails() throws {
+        let filter = NetworkFilter(types:["json"],rules:[.init(field:.httpVersion,op:.equals,value:"h2"),
+            .init(field:.requestSize,op:.greater,value:"1KB")])
+        let engine = try NetworkFilterEngine(filter)
+        XCTAssertFalse(filter.requiresDetails)
+        XCTAssertTrue(engine.matches(["id":2,"response_kind":"json","request_bytes":1025,"http_version":"h2"]))
+        XCTAssertFalse(engine.matches(["id":2,"response_kind":"json","http_version":"h2"]))
+        XCTAssertFalse(engine.matches(["id":2,"request_kind":"json","request_bytes":1024,"http_version":"h2"]))
+        XCTAssertFalse(engine.matches(["id":2,"response_kind":"json","request_bytes":1025]))
     }
 }

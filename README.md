@@ -25,7 +25,7 @@ A live UI inspector for the iOS Simulator and the Android Emulator. Voly is a ma
 
 1. Download `Voly-<version>.dmg` from [Releases](https://github.com/latifatcii/Voly/releases).
 2. Open it and drag **Voly** into **Applications**.
-3. Open Voly. The 2.1.3 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
+3. Open Voly. The 2.2.0 disk image and app have Developer ID signatures. This release has no Apple notarization ticket. If macOS blocks the first launch, review the download and allow Voly in **System Settings → Privacy & Security**.
 
 Requirements: macOS 14 or later, and Xcode with at least one iOS Simulator runtime. Runtime integration is verified on Xcode 26.2 with the iOS 18.3 and 26.2 simulator runtimes and on Xcode 27.2 with the iOS 27.2 runtime; on a runtime it can't work with, Voly says so instead of guessing. Simulators are shown by Simulator.app through Xcode 26 and by Device Hub from Xcode 27; Voly works next to either.
 
@@ -96,9 +96,13 @@ Open the flask tab to take a baseline and compare it after an edit, relaunch or 
 
 Open **Network** or use **⌘K** to find a panel. For launch traffic, select the running debug app and choose **Capture launch**. This restarts the app. Voly loads its own agent on the simulator or emulator without adding dependencies to the target project. On Android, ordinary late attachment can only show calls made after attachment. On iOS, the network observer starts before the UIKit inspector.
 
+Select **Capture… → Request & response**, confirm the exact host and repeat the interaction. Inspect query parameters, headers and supported bodies, compare exchanges or open an editable draft. **Repeat…** asks for local confirmation before sending a real request from the Mac. The **…** menu beside the filter offers search, bookmarks, a waterfall and HAR import and export. **Simulate** supports up to 20 rules per process, including query, header and GraphQL conditions.
+
+**Find the right call.** Press **⌘F** for a route filter, or combine method, status, content type and conditions in **Advanced filters**. Save a named filter with the bookmark button and pin it to reuse it across launches. **⇧⌘F** searches across requests and responses. Click a highlighted snippet to open the field, then press **⌘G** or **⇧⌘G** to move between matches. Use the filter icon in Find to keep matching requests and save the search criteria.
+
 | Requests | Latency and repeated routes | Simulated responses |
 | --- | --- | --- |
-| ![Requests and response structure](assets/inspector-network.png) | ![Duration distribution](assets/inspector-insights.png) | ![Exact response rule and UI scenario](assets/inspector-simulation.png) |
+| ![HTTP request, response body and schema](assets/inspector-network.png) | ![Duration distribution](assets/inspector-insights.png) | ![Exact response rule and UI scenario](assets/inspector-simulation.png) |
 
 These previews use example data. See [the diagnostics guide](DIAGNOSTICS.md) for supported transports, capture limits, JSON keys, optional agent access, and the independent regression fixtures. [Inspection Lab and device controls](AUDITS.md) cover UI variants, saved checks, GPX and recording.
 
@@ -190,12 +194,16 @@ UINavigationTransitionView #9 › UIViewControllerWrapperView #10 › UIView #11
 | `run_ui_matrix`, `device_control` | Check up to 24 conditions and manage supported simulator settings |
 | `capture_launch`, `trace_read`, `wait_for_request`, `trace_pause`, `trace_clear` | Inspect app HTTP activity and control capture |
 | `curl_capture`, `export_curl` | [Copy a request as cURL](DIAGNOSTICS.md#copy-a-request-as-curl) with short-lived, host-specific capture |
+| `network_filters`, `network_save_filter` | List and use saved filters, create, update, pin, rename or delete with a separate permission |
+| `network_capture`, `network_details`, `network_search` | Inspect filtered headers, query items and bodies, project JSON values or search the active host capture |
+| `network_compare`, `trace_mark`, `trace_export` | Compare two exchanges, bookmark a request, export filtered HAR 1.2 |
+| `compose_curl`, `network_repeat` | Edit a same-origin request, copy it or send it from the Mac with explicit approval |
 | `mock_set`, `mock_clear`, `throttle`, `run_scenario` | Simulate a response, latency or offline behavior and verify the UI |
 | `response_contract`, `performance_sample`, `app_console` | Check a JSON structure, inspect the process and filter its recent logs |
 | `design_diff`, `create_issue_report` | Compare reference pixels and generate masked HTML |
 | `saved_links`, `save_link` | Manage session favorites for the selected app |
 
-All 53 tools are listed through MCP. Reports retain readable text and expose structured results in `structuredContent`. For ambiguous app names, bundle IDs and process IDs, pass the exact `handle` from `list_apps` as `app`. Use `set_user_default` with an explicit `null` to delete a key. Omitting the value is an error.
+All 63 tools are listed through MCP. Reports retain readable text and expose structured results in `structuredContent`. For ambiguous app names, bundle IDs and process IDs, pass the exact `handle` from `list_apps` as `app`. Use `set_user_default` with an explicit `null` to delete a key. Omitting the value is an error.
 
 
 - **Local only.** The agent starts `Voly --mcp`, which talks to the running Voly over a socket in `~/Library/Developer/Voly/` that only your user can open. Nothing listens on the network.
@@ -350,7 +358,7 @@ scripts/package-release.sh
 
 # Distribution build using a local Developer ID Application identity
 # Optionally export VOLY_NOTARY_PROFILE with a stored notarytool profile
-VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.1.3
+VOLY_SIGN_IDENTITY="<signing identity>" scripts/package-release.sh 2.2.0
 ```
 
 ```

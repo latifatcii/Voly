@@ -12,8 +12,13 @@ class Handler(BaseHTTPRequestHandler):
         self.rfile.read(min(16384, int(self.headers.get("Content-Length", "0"))))
         print("POST /orders", flush=True)
         self.send_response(201)
-        self.send_header("Content-Length", "0")
+        body = b'{"items":[{"name":"notebook"}],"access_token":"dummy-private"}'
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Demo-Response", "from-fixture")
+        self.send_header("Set-Cookie", "demo=dummy-private")
         self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         path = urlsplit(self.path).path

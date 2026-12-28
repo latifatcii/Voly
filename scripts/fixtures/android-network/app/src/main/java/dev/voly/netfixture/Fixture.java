@@ -66,9 +66,9 @@ public final class Fixture extends Application {
     }
 
     private static void serve(ServerSocket server) {
-        byte[] body = "{\"id\":873,\"name\":\"fixture-value\"}".getBytes(StandardCharsets.UTF_8);
+        byte[] body = "{\"id\":873,\"name\":\"fixture-value\",\"access_token\":\"fixture-secret\"}".getBytes(StandardCharsets.UTF_8);
         byte[] headers = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length
-            + "\r\nCache-Control: max-age=0\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+            + "\r\nCache-Control: max-age=0\r\nSet-Cookie: id=fixture-secret\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
         while (!server.isClosed()) {
             try (Socket peer = server.accept()) {
                 peer.setSoTimeout(3000);
@@ -85,11 +85,17 @@ public final class Fixture extends Application {
     }
 
     private void pair(String path) {
-        Request request = new Request.Builder().url(base + path + "?test=fixture-query")
+        Request request = new Request.Builder().url(base + path + "?test=fixture-query&operationName=FixtureOp")
             .header("X-Test", "fixture-header").build();
         try (Response response = client.newCall(request).execute()) {
             Log.i(TAG, path + " OkHttp " + response.code());
-            response.body().close();
+            // Voly must wait for the application to read the response.
+            String received = response.body().string();
+            if (response.code() == 200 && !received.contains("fixture-secret"))
+                throw new AssertionError("Response body was modified before delivery");
+            if (response.code() == 429 && (!received.contains("fixture-mock")
+                || !"fixture-debug".equals(response.header("X-Fixture"))))
+                throw new AssertionError("Mock headers or body missing");
         } catch (IOException failure) {
             Log.i(TAG, path + " OkHttp " + failure.getClass().getSimpleName());
         }

@@ -78,7 +78,7 @@ final class EarlyScene: UIResponder, UIWindowSceneDelegate {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("fixture", forHTTPHeaderField: "X-Demo")
             request.setValue("Bearer dummy-value", forHTTPHeaderField: "Authorization")
-            request.httpBody = Data(#"{"count":2,"name":"O'Brien","token":"dummy-value"}"#.utf8)
+            request.httpBody = Data(#"{"operationName":"MakeOrder","count":2,"name":"O'Brien","token":"dummy-value"}"#.utf8)
             URLSession.shared.dataTask(with: request) { _, response, _ in
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 DispatchQueue.main.async { Requests.record("post", status: status) }

@@ -19,7 +19,7 @@ struct InspectorShell: View {
         #if DEBUG
         switch UIPreviewRenderer.variant {
         case "insights": _networkTab = State(initialValue: .insights)
-        case "simulation": _networkTab = State(initialValue: .simulate)
+        case "simulation", NetworkPreview.fields.rawValue: _networkTab = State(initialValue: .simulate)
         case "report": _studioTab = State(initialValue: .report)
         case "agents": _studioTab = State(initialValue: .agents)
         default: break
